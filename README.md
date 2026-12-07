@@ -84,6 +84,9 @@ Single request with `--split` (CPU+GPU split).
 
 Requires the Level Zero headers and loader, ocloc (the build compiles the kernels with `ocloc -device ptl`) and libclang (for bindgen).
 
+Tested with (not minimum requirements): Level Zero loader 1.28.2, compute-runtime / ocloc 26.14, IGC 2.32.7,
+libclang 21, Rust 1.100.1 (pinned by `rust-toolchain.toml`).
+
 ```bash
 cd qwen4_35b_a3b.rt
 ~/.cargo/bin/cargo build --release        # produces target/release/q4rt

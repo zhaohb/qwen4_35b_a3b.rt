@@ -84,6 +84,9 @@
 
 需要 Level Zero 头文件和 loader、ocloc（构建时用 `ocloc -device ptl` 编译 kernel），以及 libclang（bindgen 用）。
 
+测试所用版本（不是最低要求）：Level Zero loader 1.28.2，compute-runtime / ocloc 26.14，IGC 2.32.7，libclang 21，
+Rust 1.100.1（由 `rust-toolchain.toml` 固定）。
+
 ```bash
 cd qwen4_35b_a3b.rt
 ~/.cargo/bin/cargo build --release        # 生成 target/release/q4rt
