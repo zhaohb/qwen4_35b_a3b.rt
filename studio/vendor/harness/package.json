@@ -1,0 +1,8 @@
+{
+  "name": "q4rt-harness-stage",
+  "private": true,
+  "description": "Staging folder for the pinned DeepSeek Harness (dsh). Installed with --ignore-scripts; see ../../harness-pin.json.",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.1-alpha.3"
+  }
+}

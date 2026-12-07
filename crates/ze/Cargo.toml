@@ -1,0 +1,9 @@
+[package]
+name = "ze"
+description = "Thin safe wrappers over Level Zero: context, USM, modules, kernels, command lists, events, fences"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ze-sys.workspace = true

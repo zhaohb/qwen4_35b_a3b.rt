@@ -1,0 +1,11 @@
+{
+  "component": "deepseek-harness",
+  "package": "@deepseek-ai/dsh",
+  "version": "0.2.1-alpha.3",
+  "upstreamCommit": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+  "integrity": "sha512-RngmQ6wIOo58crUgOMcIoj7IRo62ZZuPVORJ65jnUd1m4XbRGYtn63uPW81pjw7eJvkf8o6uaggkGF+Urfzf5w==",
+  "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.1-alpha.3.tgz",
+  "license": "MIT",
+  "lockfile": "vendor/harness/package-lock.json",
+  "note": "The same Harness version Strata 0.2.28 pins (app/desktop/harness-pin.json there, commit 57190202). Staged by app/desktop/scripts/stage-harness.mjs with npm ci --ignore-scripts from the committed lockfile; the stage script refuses a different version or integrity. Strata's three dependency patches are not applied."
+}

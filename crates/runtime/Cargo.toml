@@ -1,0 +1,15 @@
+[package]
+name = "runtime"
+description = "Weights on the GPU, buffers, decode step"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+vision.workspace = true
+ze.workspace = true
+kernels.workspace = true
+model.workspace = true
+loader.workspace = true
+anyhow.workspace = true
+libc.workspace = true

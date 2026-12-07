@@ -1,0 +1,37 @@
+{
+  "name": "q4rt-studio-host",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Q4RT Studio - host server and web UI",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:web": "vite",
+    "dev:host": "node server/index.mjs",
+    "build": "vite build",
+    "serve": "node server/index.mjs --dist dist",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.0",
+    "pdfjs-dist": "^6.5.438",
+    "prismjs": "^1.30.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/prismjs": "^1.26.6",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "playwright-core": "^1.65.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "cli"
+description = "q4rt: serve | decode | probe | bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "q4rt"
+path = "src/main.rs"
+
+[dependencies]
+ze.workspace = true
+kernels.workspace = true
+model.workspace = true
+loader.workspace = true
+tokenizer.workspace = true
+runtime.workspace = true
+server.workspace = true
+vision.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true

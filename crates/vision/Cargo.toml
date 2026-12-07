@@ -1,0 +1,10 @@
+[package]
+name = "vision"
+description = "Image preprocessing for the Qwen4 vision tower (Qwen2VLImageProcessor port), host side"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

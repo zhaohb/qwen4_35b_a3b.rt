@@ -1,0 +1,10 @@
+node_modules/
+dist/
+target/
+vendor/harness/node_modules/
+vendor/harness/BUNDLE.json
+app/desktop/src-tauri/resources/node/
+app/desktop/src-tauri/resources/harness/
+app/desktop/src-tauri/gen/
+.data/
+*.log

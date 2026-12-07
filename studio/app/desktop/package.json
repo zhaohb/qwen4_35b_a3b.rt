@@ -1,0 +1,18 @@
+{
+  "name": "q4rt-studio-desktop",
+  "productName": "Q4RT Studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Q4RT Studio desktop shell (Tauri 2)",
+  "scripts": {
+    "build:ui": "npm --prefix ../host run build",
+    "stage:harness": "node scripts/stage-harness.mjs",
+    "stage:node": "node scripts/fetch-node.mjs",
+    "tauri": "node scripts/tauri.mjs",
+    "tauri:dev": "node scripts/tauri.mjs dev",
+    "build": "npm run build:ui && npm run stage:node && node scripts/stage-harness.mjs --check --resources && node scripts/tauri.mjs build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

@@ -1,0 +1,7 @@
+[package]
+name = "kernels"
+description = "OpenCL C kernels compiled ahead of time by ocloc for PTL (Xe3) and embedded as native binaries"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+build = "build.rs"

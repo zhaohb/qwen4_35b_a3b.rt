@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/ze-sys", "crates/ze", "crates/kernels", "crates/model", "crates/loader", "crates/tokenizer", "crates/runtime", "crates/vision", "crates/server", "crates/cli"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+ze-sys = { path = "crates/ze-sys" }
+ze = { path = "crates/ze" }
+kernels = { path = "crates/kernels" }
+model = { path = "crates/model" }
+loader = { path = "crates/loader" }
+tokenizer = { path = "crates/tokenizer" }
+runtime = { path = "crates/runtime" }
+server = { path = "crates/server" }
+vision = { path = "crates/vision" }
+anyhow = "1"
+bindgen = "0.72"
+clap = { version = "4", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde = { version = "1", features = ["derive"] }
+libc = "0.2"
+
+[profile.release]
+debug = 1
+codegen-units = 1
+lto = "thin"
