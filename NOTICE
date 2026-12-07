@@ -1,0 +1,6 @@
+qwen4_35b_a3b.rt
+Copyright 2026 Intel Corporation
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes software derived from c0ven (MIT), and Q4RT Studio includes software derived from Strata (MIT)
+and bundles the DeepSeek Harness (MIT). See THIRD_PARTY.md and studio/THIRD_PARTY.md.

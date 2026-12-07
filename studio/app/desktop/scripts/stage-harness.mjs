@@ -76,9 +76,12 @@ if (args.includes('--resources')) {
       if (unused.some(u => (sep + rel).includes(u))) { skipped++; return false; }
       const parts = rel.split(sep);
       const name = parts.at(-1);
-      // a folder named for another operating system (prebuilds/linux-x64, @img/sharp-darwin-arm64, @koromix/koffi-linux-x64, ...)
+      // a folder named for another operating system (prebuilds/linux-x64, @img/sharp-darwin-arm64, @koromix/koffi-linux-x64, ...);
+      // never the Harness's own JS packages: dsh-subprocess-local imports @deepseek-ai/dsh-win32-process on every OS, and without
+      // it subprocess / sandbox / shell never start on Linux (the agent fails with "waiting for shell")
       const m = otherOs.exec(name);
-      if (m && m[2] !== os && parts.includes('node_modules')) { skipped++; return false; }
+      const harnessJs = parts.at(-2) === '@deepseek-ai' && name.startsWith('dsh-');
+      if (m && m[2] !== os && parts.includes('node_modules') && !harnessJs) { skipped++; return false; }
       // Linux: only binaries for this machine (glibc, this CPU). linuxdeploy, which builds the AppImage, runs `ldd` on every ELF file in
       // the bundle and stops at a musl or foreign-CPU one (node-pty prebuilds/linux-arm64, koffi musl_x64, the system addon's bin/musl).
       if (os === 'linux' && parts.includes('node_modules') && notThisLinux(name)) { skipped++; return false; }
