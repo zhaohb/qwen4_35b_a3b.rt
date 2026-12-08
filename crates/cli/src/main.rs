@@ -51,8 +51,9 @@ enum Cmd {
         host: String,
         #[arg(long, default_value_t = 8000)]
         port: u16,
-        #[arg(long, default_value_t = 65536)]
-        max_ctx: usize,
+        /// context positions per slot (default 65536; 131072 with the MoE offload, Q4_OFFLOAD=1, whose KV is 8-bit)
+        #[arg(long)]
+        max_ctx: Option<usize>,
         /// prefill chunk (tokens)
         #[arg(long, default_value_t = 2048)]
         prefill: usize,
@@ -70,9 +71,10 @@ enum Cmd {
         /// KV pool for the slots in GB (0: 8 for checkpoints over 64 GB, else 12)
         #[arg(long, default_value_t = 0.0)]
         kv_pool_gb: f64,
-        /// temperature for requests that set none (0 = greedy: MTP drafts; e.g. agent clients that omit it)
-        #[arg(long, default_value_t = 1.0)]
-        default_temperature: f64,
+        /// temperature for requests that set none (0 = greedy: MTP drafts; e.g. agent clients that omit it);
+        /// default 1.0, 0 with the MoE offload (Q4_OFFLOAD=1)
+        #[arg(long)]
+        default_temperature: Option<f64>,
     },
     /// Hardware probes (plan P0). Prints a JSON record per probe.
     Probe {
@@ -243,10 +245,15 @@ fn main() -> Result<()> {
             println!("{}", serde_json::json!({"grid_thw": im.grid, "patches": im.n_patches(), "tokens": im.n_tokens()}));
             Ok(())
         }
-        Cmd::Serve { model, host, port, max_ctx, prefill, mtp, split, served_name, slots, kv_pool_gb, default_temperature } => server::serve(server::ServeOpts {
-            model, host, port, max_ctx, prefill, mtp, split: split.then_some((0.35, 11, 0.45)), served_name, slots: slots.clamp(1, 8), kv_pool_gb,
-            default_temperature,
-        }),
+        Cmd::Serve { model, host, port, max_ctx, prefill, mtp, split, served_name, slots, kv_pool_gb, default_temperature } => {
+            // the MoE offload's defaults: 128K context (8-bit KV), greedy unless the request says otherwise
+            let offload = std::env::var("Q4_OFFLOAD").is_ok_and(|v| v == "1");
+            server::serve(server::ServeOpts {
+                model, host, port, max_ctx: max_ctx.unwrap_or(if offload { 131072 } else { 65536 }),
+                prefill, mtp, split: split.then_some((0.35, 11, 0.45)), served_name, slots: slots.clamp(1, 8), kv_pool_gb,
+                default_temperature: default_temperature.unwrap_or(if offload { 0.0 } else { 1.0 }),
+            })
+        }
         Cmd::Decode { model, golden, prompt, prompt_file, n, max_ctx, profile, split, split_head, split_threads, split_gdn, prefill, mtp_measure, mtp } => decode(&model, &golden, match prompt_file {
             Some(f) => Some(std::fs::read_to_string(f)?),
             None => prompt,

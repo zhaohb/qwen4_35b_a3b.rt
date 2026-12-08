@@ -145,7 +145,7 @@ qwen4_35b_a3b.rt/
 Windows 11 的 Panther Lake 笔记本上，GPU 只能看到一部分系统内存（32 GB 的机器约 16.5 GiB），放不下 24.9 GB 的 int4 权重。设置 `Q4_OFFLOAD=1` 后，稠密权重、int8 lm_head 和 KV cache 留在 GPU 上，路由专家分成三层：
 
 - **T0：** 每层最常用的专家，常驻 GPU。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
-- **T1：** 其余专家的槽位缓存，默认 1.5 GB。
+- **T1：** 其余专家的槽位缓存，默认 2.5 GB。
 - **T2：** 磁盘上的专家文件（`q4rt_experts_int4.bin`，含 MTP 层共 18.6 GB），用无缓冲 I/O 读取，页缓存不增长。
 
 MoE kernel 通过每层一张地址表读专家，所以输出与全常驻路径**逐字节一致**，变的只是权重存放的位置。decode 时每层的路由结果交给一个主机线程，由它填地址表，并预取下一层预测会用到的专家；prefill 按层处理所有 chunk，每个冷专家每个 prompt 只读一次。offload 下 MTP、prompt lookup 和多 slot 批处理都能用。只支持 int4 checkpoint（FP8 专家大一倍）。
@@ -171,10 +171,10 @@ set Q4_EXPERT_HEAT_OUT=
 
 ```bat
 set Q4_OFFLOAD=1
-target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000 --max-ctx 8192 --default-temperature 0
+target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-`--mtp 2`（默认）和 `--slots 4` 与 Linux 上用法相同。`--max-ctx` 越大，T0 能用的空间越小；长上下文请加 `Q4_KV_CPU=1`（见下）。
+设置 `Q4_OFFLOAD=1` 后，server 的默认值就是实测最优的配置：**128K 上下文**（`--max-ctx 131072`，8-bit KV）、T1 2.5 GB、GPU 余量 0.1 GB、prefill chunk 1024、MTP k=2 + prompt lookup，请求未指定 temperature 时按 greedy 处理（`--default-temperature 0`）。128K 的 KV cache（2.0 GB）让 T0 降到每层 96/256 个专家；`--max-ctx` 设小一些 T0 会更大（8K 时每层 128 个），更长的上下文请加 `Q4_KV_CPU=1`（见下）。`--slots 4` 与 Linux 上用法相同。
 
 ### 性能（Arc B390 笔记本，32 GB LPDDR5x，int4 group 32）
 
@@ -187,13 +187,13 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 | 4K（4094 token） | 普通 | 5.23 s | **62.6 ms**（16.0 tok/s） | 137 / 256 = 54%（9.70 GB） |
 | 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms**（21.6 tok/s） | 131 / 256 = 51%（9.50 GB） |
 
-长 prompt 想要最短 TTFT，用默认的 T1 / 余量，加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms）。
+长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms）。
 
 **这些测试的配置：**
 
 | 项目 | 设置 |
 |---|---|
-| 变量 | `Q4_OFFLOAD=1 Q4_EXPERT_CACHE_GB=2.5 Q4_GPU_MARGIN_GB=0.1`，`--prefill 1024`；普通模式另加 `Q4_MTP=0 Q4_LOOKUP=0`，MTP 模式加 `--mtp 2` |
+| 变量 | `Q4_OFFLOAD=1`（T1 2.5 GB 和 GPU 余量 0.1 GB 是它的默认值），`--prefill 1024`，`q4rt decode` 的 8192 位置上下文；普通模式另加 `Q4_MTP=0 Q4_LOOKUP=0`，MTP 模式加 `--mtp 2` |
 | T0 | 启动时按 GPU 预算自动计算（Level Zero 报告 17.68 GB，加载后用了 17.30 GB），按热度文件排序；热度文件用 `Q4_EXPERT_HEAT_OUT` 在 12 个混合 prompt（代码、中英文写作、问答）上统计 |
 | T1 | 1412 个槽位，2.50 GB |
 | 预取 | 下一层预测的前 12 个专家，4 个 I/O 线程 |
@@ -203,10 +203,10 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 | 关闭 | 视觉塔，CPU split（CPU 和 GPU 共用内存总线，没有收益），`Q4_KV_CPU` |
 | 专家来源（1K 普通 decode） | T0 73.9%，提前预取 13.4%，T1 9.9%，等待读盘 2.8%（每 token 0.7 个专家） |
 
-`Q4_GPU_MARGIN_GB=0.1` 离 GPU 上限更近；如果还有其他程序在用 GPU，请保留默认的 0.2。
+默认的 GPU 余量 0.1 GB 离 GPU 上限很近；如果还有其他程序在用 GPU，请设 `Q4_GPU_MARGIN_GB=0.2` 或更大。
 
 ```bat
-set Q4_OFFLOAD=1& set Q4_EXPERT_CACHE_GB=2.5& set Q4_GPU_MARGIN_GB=0.1
+set Q4_OFFLOAD=1
 rem 普通模式
 set Q4_MTP=0& set Q4_LOOKUP=0
 target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024
@@ -233,8 +233,8 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 |---|---|---|
 | `Q4_OFFLOAD=1` | 关 | 打开 MoE offload（int4） |
 | `Q4_EXPERT_GPU_RATIO` | 自动 | T0 中专家的比例（0–1）；默认取预算能放下的最大值 |
-| `Q4_GPU_MARGIN_GB` | 0.2 | 计算 T0 时留出的 GPU 内存余量 |
-| `Q4_EXPERT_CACHE_GB` | 1.5 | T1 槽位缓存大小 |
+| `Q4_GPU_MARGIN_GB` | 0.1 | 计算 T0 时留出的 GPU 内存余量（有其他程序用 GPU 时调大） |
+| `Q4_EXPERT_CACHE_GB` | 2.5 | T1 槽位缓存大小（1.5 时 TTFT 更快，decode 慢约 2 ms/token） |
 | `Q4_EXPERT_PREFETCH` | 12 | 为下一层预测并预取的专家数 |
 | `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
 | `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |
@@ -321,13 +321,13 @@ pkill -x q4rt; sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--port` / `--host` | 8000 / 0.0.0.0 | 监听地址 |
-| `--max-ctx` | 65536 | 最大上下文（多 slot 时按 KV 池大小均分给每路） |
+| `--max-ctx` | 65536（`Q4_OFFLOAD=1` 时 131072） | 最大上下文（多 slot 时按 KV 池大小均分给每路） |
 | `--prefill` | 2048 | prefill 的 chunk 大小（token） |
 | `--mtp` | 2 | greedy 请求每次 verify 的 MTP 草稿数，0 = 关 |
 | `--split` | 关 | CPU+GPU split，建议打开 |
 | `--slots` | 1 | 并发路数，最多 8 |
 | `--kv-pool-gb` | 0（自动） | 多 slot 的 KV 池大小：int4 默认 8 GB，FP8 默认 12 GB |
-| `--default-temperature` | 1.0 | 请求未指定 temperature 时用的值，设成 0 可以用上 MTP |
+| `--default-temperature` | 1.0（`Q4_OFFLOAD=1` 时为 0） | 请求未指定 temperature 时用的值，设成 0 可以用上 MTP |
 | `--served-name` | qwen4-35b-a3b | `/v1/models` 返回的模型名 |
 
 ### 调用

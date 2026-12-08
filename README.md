@@ -146,7 +146,7 @@ qwen4_35b_a3b.rt/
 On a Windows 11 Panther Lake laptop the GPU can see only part of system memory (about 16.5 GiB on a 32 GB machine), which does not hold the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the engine keeps the dense weights, the int8 lm_head and the KV cache on the GPU and splits the routed experts into three tiers:
 
 - **T0:** the hottest experts of every layer, resident on the GPU. Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
-- **T1:** a slot cache for the other experts, 1.5 GB by default.
+- **T1:** a slot cache for the other experts, 2.5 GB by default.
 - **T2:** the expert file on disk (`q4rt_experts_int4.bin`, 18.6 GB including the MTP layer), read with unbuffered I/O so the page cache does not grow.
 
 The MoE kernels read experts through a per-layer address table, so the output is **byte-identical** to the GPU-resident path; only the place the weights live changes. Decode hands each layer's routing over to a host thread, which fills the table and prefetches the next layer's predicted experts; prefill runs layer by layer over all chunks, so each cold expert is read once per prompt. MTP, prompt lookup and multi-slot batching work under offload. Only the int4 checkpoint is supported (FP8 experts are twice as large).
@@ -172,10 +172,10 @@ The expert file is written once. Every start compares its `.meta` with the model
 
 ```bat
 set Q4_OFFLOAD=1
-target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000 --max-ctx 8192 --default-temperature 0
+target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-`--mtp 2` (the default) and `--slots 4` work as on Linux. A larger `--max-ctx` leaves less room for T0; for long contexts add `Q4_KV_CPU=1` (below).
+With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K context** (`--max-ctx 131072`, 8-bit KV), T1 2.5 GB, GPU margin 0.1 GB, prefill chunk 1024, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature (`--default-temperature 0`). The 128K KV cache (2.0 GB) leaves T0 96 of 256 experts per layer; a smaller `--max-ctx` gives T0 more room (8K: 128 per layer), and for longer contexts add `Q4_KV_CPU=1` (below). `--slots 4` works as on Linux.
 
 ### Performance (Arc B390 laptop, 32 GB LPDDR5x, int4 group 32)
 
@@ -188,13 +188,13 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 | 4K (4094 tokens) | plain | 5.23 s | **62.6 ms** (16.0 tok/s) | 137 / 256 = 54% (9.70 GB) |
 | 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms** (21.6 tok/s) | 131 / 256 = 51% (9.50 GB) |
 
-For the shortest TTFT on long prompts use the default T1 / margin and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms).
+For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms).
 
 **Configuration of these runs:**
 
 | Item | Setting |
 |---|---|
-| Variables | `Q4_OFFLOAD=1 Q4_EXPERT_CACHE_GB=2.5 Q4_GPU_MARGIN_GB=0.1`, `--prefill 1024`; plain rows add `Q4_MTP=0 Q4_LOOKUP=0`, MTP rows `--mtp 2` |
+| Variables | `Q4_OFFLOAD=1` (T1 2.5 GB and GPU margin 0.1 GB are its defaults), `--prefill 1024`, `q4rt decode`'s 8192-position context; plain rows add `Q4_MTP=0 Q4_LOOKUP=0`, MTP rows `--mtp 2` |
 | T0 | sized at startup from the GPU budget (Level Zero reports 17.68 GB, 17.30 GB in use after loading), ranked by a heat file recorded with `Q4_EXPERT_HEAT_OUT` on 12 mixed prompts (code, English and Chinese prose, Q&A) |
 | T1 | 1412 slots, 2.50 GB |
 | Prefetch | top 12 predicted experts of the next layer, 4 I/O threads |
@@ -204,10 +204,10 @@ For the shortest TTFT on long prompts use the default T1 / margin and `--prefill
 | Off | vision tower, CPU split (no gain: CPU and GPU share the memory bus), `Q4_KV_CPU` |
 | Expert sources (1K plain decode) | T0 73.9%, prefetched 13.4%, T1 9.9%, read while the layer waited 2.8% (0.7 experts per token) |
 
-`Q4_GPU_MARGIN_GB=0.1` leaves less headroom below the GPU limit; keep the default 0.2 if other programs use the GPU.
+The default GPU margin of 0.1 GB leaves little headroom below the GPU limit; set `Q4_GPU_MARGIN_GB=0.2` or more if other programs use the GPU.
 
 ```bat
-set Q4_OFFLOAD=1& set Q4_EXPERT_CACHE_GB=2.5& set Q4_GPU_MARGIN_GB=0.1
+set Q4_OFFLOAD=1
 rem plain
 set Q4_MTP=0& set Q4_LOOKUP=0
 target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024
@@ -234,8 +234,8 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 |---|---|---|
 | `Q4_OFFLOAD=1` | off | Turn on MoE offload (int4) |
 | `Q4_EXPERT_GPU_RATIO` | auto | Fraction of experts in T0 (0–1); by default the largest that fits the budget |
-| `Q4_GPU_MARGIN_GB` | 0.2 | GPU memory left free when sizing T0 |
-| `Q4_EXPERT_CACHE_GB` | 1.5 | T1 slot cache size |
+| `Q4_GPU_MARGIN_GB` | 0.1 | GPU memory left free when sizing T0 (raise it when other programs use the GPU) |
+| `Q4_EXPERT_CACHE_GB` | 2.5 | T1 slot cache size (1.5 gives a faster TTFT, ~2 ms/token slower decode) |
 | `Q4_EXPERT_PREFETCH` | 12 | Experts predicted and prefetched for the next layer |
 | `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
 | `Q4_EXPERT_FILE` | next to the model | Path of the expert file |
@@ -322,13 +322,13 @@ pkill -x q4rt; sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
 | Option | Default | Description |
 |---|---|---|
 | `--port` / `--host` | 8000 / 0.0.0.0 | Listen address |
-| `--max-ctx` | 65536 | Maximum context (with several slots, the KV pool is split evenly across them) |
+| `--max-ctx` | 65536 (131072 with `Q4_OFFLOAD=1`) | Maximum context (with several slots, the KV pool is split evenly across them) |
 | `--prefill` | 2048 | Prefill chunk size in tokens |
 | `--mtp` | 2 | MTP drafts per verify step for greedy requests; 0 = off |
 | `--split` | off | CPU+GPU split; recommended |
 | `--slots` | 1 | Concurrent sequences, up to 8 |
 | `--kv-pool-gb` | 0 (auto) | KV pool for the slots: 8 GB for int4, 12 GB for FP8 by default |
-| `--default-temperature` | 1.0 | Temperature for requests that set none; 0 lets them use MTP |
+| `--default-temperature` | 1.0 (0 with `Q4_OFFLOAD=1`) | Temperature for requests that set none; 0 lets them use MTP |
 | `--served-name` | qwen4-35b-a3b | Model name reported by `/v1/models` |
 
 ### Calling the server

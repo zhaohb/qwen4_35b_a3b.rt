@@ -105,14 +105,14 @@ pub struct Offload<'g> {
 
 impl<'g> Offload<'g> {
     /// T1, the tables and the handoff events; T0 comes with [`Offload::prepare`], once the engine's other buffers
-    /// exist. Settings: Q4_EXPERT_CACHE_GB (T1, 1.5), Q4_EXPERT_PREFETCH (experts predicted per layer, 12; 0 = off),
+    /// exist. Settings: Q4_EXPERT_CACHE_GB (T1, 2.5: holds the experts neighbouring tokens reuse; 1.5 decodes ~2 ms slower), Q4_EXPERT_PREFETCH (experts predicted per layer, 12; 0 = off),
     /// Q4_EXPERT_IO_THREADS (4). `routers`: every layer's router rows (bf16 [ne][h], host-readable).
     pub fn new(gpu: &'g Gpu, src: &OffloadSrc, routers: Vec<usize>, h: usize) -> Result<Offload<'g>> {
         let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let (nl, ne) = (src.nl, src.ne);
         anyhow::ensure!(routers.len() == nl, "offload: {} router pointers for {nl} layers", routers.len());
-        let nslots = ((envf("Q4_EXPERT_CACHE_GB", 1.5) * 1e9) as usize / src.rec).max(64);
+        let nslots = ((envf("Q4_EXPERT_CACHE_GB", 2.5) * 1e9) as usize / src.rec).max(64);
         let pf_k = envu("Q4_EXPERT_PREFETCH", 12).min(ne);
         let threads = envu("Q4_EXPERT_IO_THREADS", 4);
         // T0 order: each layer's most used experts first (heat file), else the lowest ids
@@ -166,7 +166,7 @@ impl<'g> Offload<'g> {
 
     /// Loads T0 (once): Q4_EXPERT_GPU_RATIO of every layer's experts, else as many as the GPU memory budget leaves:
     /// min(the device's memory, the OS budget: budget::query) - the allocations so far - `reserve` (buffers the
-    /// engine allocates later: prompt state, prefix checkpoints) - Q4_GPU_MARGIN_GB (0.2). On a Windows 11 Arc B390 laptop (16.5 GiB GPU-visible) every
+    /// engine allocates later: prompt state, prefix checkpoints) - Q4_GPU_MARGIN_GB (0.1; raise it when other programs use the GPU). On a Windows 11 Arc B390 laptop (16.5 GiB GPU-visible) every
     /// allocation counts against the device's 17.68 GB (its DXGI budget is 18.5 GB): a run peaking at 17.66 GB
     /// worked, one over 17.68 GB failed at a launch (0x70000003).
     /// `mtp`: the MTP layer runs (its experts get a T0 share too).
@@ -178,7 +178,7 @@ impl<'g> Offload<'g> {
         let nl = if mtp { self.nl } else { self.nt };
         let os = budget::query();
         let budget = os.map_or(self.gpu.info.global_mem, |b| b.0.min(self.gpu.info.global_mem));
-        let margin = (std::env::var("Q4_GPU_MARGIN_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.2) * 1e9) as u64;
+        let margin = (std::env::var("Q4_GPU_MARGIN_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.1) * 1e9) as u64;
         let used = self.gpu.allocated();
         if used + reserve + margin > budget {
             // it would fail later, at some launch: say so now (the KV cache grows with --max-ctx and --slots)
@@ -202,10 +202,10 @@ impl<'g> Offload<'g> {
         let s = std::time::Instant::now();
         let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if l < nl { n0 } else { 0 }].to_vec()).collect();
         self.cache.borrow_mut().load_t0(self.gpu, &ids)?;
-        self.publish();
         self.cold.set(ne - n0);
         self.t0_done.set(true);
         self.budget.set(budget);
+        self.publish();
         eprintln!(
             "offload: T0 {n0}/{ne} experts per layer by {} ({:.2} GB, read in {:.1} s); GPU memory budget {:.2} GB, {:.2} GB allocated before, {:.2} GB reserved{}",
             if self.heat { "heat" } else { "id" },
