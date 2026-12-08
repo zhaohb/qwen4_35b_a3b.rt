@@ -4,8 +4,8 @@ English | [中文](README_zh.md)
 
 **qwen4_35b_a3b.rt** is an inference engine written specifically for **Qwen4-35B-A3B** on the Intel Panther Lake (Xe3) integrated GPU.
 
-- **Implementation:** Rust + Level Zero + OpenCL C kernels, compiled offline with ocloc.
-- **Weights stay in GPU-visible shared memory:** no MoE offload.
+- **Implementation:** Rust + Level Zero + OpenCL C kernels: one set of sources, compiled offline with ocloc on Linux and by the driver's OpenCL compiler on Windows.
+- **Two platforms:** on Windows 11 laptops the int4 model runs with **MoE offload**: the hottest routed experts stay on the GPU and the rest stream from an NVMe expert file ([Windows 11 (MoE offload)](#windows-11-moe-offload)). On Linux every weight stays in GPU-visible shared memory.
 - **Whole-step replay:** the entire decode step is recorded once into a command list and replayed every step, similar to CUDA Graph.
 - **CPU assist:** the CPU computes part of the weight rows to add bandwidth on top of the GPU's read path.
 - **Serving:** an OpenAI / Anthropic compatible HTTP server with tool calls, reasoning content, image input, MTP speculative decoding, prefix cache and 8-way continuous batching.
@@ -15,7 +15,7 @@ Two checkpoints are supported:
 | Model | Quantization | Notes |
 |---|---|---|
 | [intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound) | Routed experts and the PLE table in MXFP8 (E4M3 + E8M0, auto-round RTN), everything else BF16 | Main baseline; outputs pass the golden gate (judged against transformers 5.26 in fp32) |
-| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | Routed experts in GPTQ int4 (group 128); MTP experts and the PLE table BF16; everything else BF16 | Faster; outputs agree with FP8 in meaning, not guaranteed word for word |
+| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | Routed experts in GPTQ int4 (group 128; newer revisions use group 32, which the MoE offload path supports); MTP experts and the PLE table BF16; everything else BF16 | Faster; outputs agree with FP8 in meaning, not guaranteed word for word |
 
 Both are quantized from the original [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). Put the downloaded model next to the repository, e.g. `../Qwen4-35B-A3B-GPTQ-Int4`.
 
@@ -25,18 +25,237 @@ The engine never changes weight precision, with one exception: the lm_head is qu
 
 ## Hardware and software requirements
 
-| Item | Requirement |
+Two platforms are supported. **Windows 11** runs the int4 checkpoint through the MoE offload ([below](#windows-11-moe-offload)), for machines whose GPU sees less memory. **Linux** keeps every weight in GPU-visible memory and runs both checkpoints with every feature. The tables list the environments everything in this README was measured on: these are tested versions, not minimum versions.
+
+Common to both: an **Intel Panther Lake (Xe3) integrated GPU**. The kernels use bf16/fp16 DPAS and 2D block IO and are built for `-device ptl`; other GPUs are untested. Memory bandwidth directly sets decode speed.
+
+### Windows 11 (tested environment)
+
+| Item | Tested with |
 |---|---|
-| GPU | **An Intel Panther Lake (Xe3) integrated GPU**: kernels are compiled with `ocloc -device ptl` and use bf16/fp16 DPAS and 2D block IO; other GPUs are untested |
-| CPU | The CPU split (`--split`) uses AVX2; fewer cores or less memory bandwidth means a smaller split gain |
-| Memory | int4 needs about 33 GB for the GPU (weights 24.9 GB + 8-slot KV 8 GB); the PLE table needs about 41 GB more of page cache to reach the speeds below. Memory bandwidth directly sets decode speed |
-| OS | Linux with an xe driver that supports the PTL iGPU |
-| GPU software | Level Zero headers and loader, and an ocloc that supports `-device ptl` |
-| Toolchain | Rust, pinned by `rust-toolchain.toml` and installed by rustup automatically; crate versions are locked in `Cargo.lock` |
+| Machine | Core Ultra X7 358H laptop, Arc B390 iGPU, 32 GB LPDDR5x-9600 (about 16.5 GiB GPU-visible) |
+| OS | Windows 11 Home 26H2 (build 26300) |
+| GPU driver | Intel Arc graphics driver **32.0.101.8509** (ships the Level Zero loader `ze_loader.dll` and the OpenCL compiler the build uses; there is no ocloc on Windows) |
+| Level Zero SDK | `level-zero-win-sdk-1.28.2.zip` from the [oneapi-src/level-zero releases](https://github.com/oneapi-src/level-zero/releases) (headers and `ze_loader.lib`) |
+| C++ toolchain | Visual Studio Build Tools 2026 (**18.2**), workload "Desktop development with C++": MSVC **14.50.35717**, Windows SDK **10.0.26100.0** |
+| bindgen | libclang **18.1.1** from `pip install libclang` (Python 3.13) |
+| Rust | **1.100.1** (MSVC host, `x86_64-pc-windows-msvc`), pinned by `rust-toolchain.toml`; rustup 1.29.1 |
+| Disk | NVMe with about 19 GB free next to the model for the expert file (18.6 GB) |
+| Model | int4 only (the FP8 experts are twice as large) |
+
+### Linux (tested environment)
+
+| Item | Tested with |
+|---|---|
+| Machine | Core Ultra X7 368H, Arc B390 iGPU, 96 GB LPDDR5x-10667 |
+| Memory needed | int4: about 33 GB for the GPU (weights 24.9 GB + 8-slot KV 8 GB), plus about 41 GB of page cache for the PLE table; FP8: weights 40.7 GB |
+| CPU split | `--split` uses AVX2; fewer cores or less memory bandwidth means a smaller gain |
+| OS / kernel | Ubuntu 26.04 LTS, Linux 7.0.2 with the in-tree `xe` driver |
+| GPU runtime | Intel compute-runtime **26.14.37833.4**: `libze-intel-gpu1`, `libze-intel-gpu-dev`, `intel-opencl-icd`, `intel-ocloc`, `intel-ocloc-dev` |
+| GPU compiler | IGC **2.32.7** (`libigc2`, `libigc-tools`, `libigc-dev`), gmmlib **22.10.0** (`libigdgmm12`, `libigdgmm-dev`) |
+| Level Zero | loader and headers **1.28.2** (`libze1`, `libze-dev`) |
+| bindgen | libclang **21.1.8** (`libclang1-21`) |
+| C toolchain | gcc **15.2** (`build-essential`; the build takes the C headers from gcc) |
+| Rust | **1.100.1**, pinned by `rust-toolchain.toml` (rustup 1.29.3 installs it automatically); crates locked in `Cargo.lock` |
+| Permissions | the user is in the `render` group (access to `/dev/dri/renderD*`) |
+
+Ubuntu 26.04's own archive has compute-runtime 26.05, which we have not tested; the versions above come from the [intel/compute-runtime releases](https://github.com/intel/compute-runtime/releases) (with the IGC and gmmlib versions each release lists) and the [oneapi-src/level-zero releases](https://github.com/oneapi-src/level-zero/releases).
 
 ---
 
-## Best measured performance
+## Build
+
+The first build compiles every kernel variant and takes a while. Kernels are cached by content, with the compiler version in the cache key.
+
+### Windows 11
+
+1. Install the Intel Arc graphics driver, and Visual Studio Build Tools with the "Desktop development with C++" workload (MSVC and the Windows SDK).
+2. Install Rust with `rustup-init.exe` (default host `x86_64-pc-windows-msvc`).
+3. Unpack `level-zero-win-sdk-1.28.2.zip`, for example to `C:\level-zero-sdk` (it has `include\` and `lib\`).
+4. Install libclang: `pip install libclang`; its `libclang.dll` is in `<python>\Lib\site-packages\clang\native`.
+5. Build from a normal `cmd` window:
+
+```bat
+set Q4_ZE_SDK=C:\level-zero-sdk
+set LIBCLANG_PATH=C:\path\to\python\Lib\site-packages\clang\native
+cd qwen4_35b_a3b.rt
+tools\build_windows.cmd
+target\release\q4rt.exe probe info
+```
+
+`tools\build_windows.cmd` finds the newest Build Tools with vswhere, loads the x64 MSVC environment (`vcvars64.bat`) and runs `cargo build --release` (extra arguments go to cargo). The kernels are compiled from the same `.cl` sources as on Linux, by the driver's OpenCL compiler. The result is `target\release\q4rt.exe`; it needs `Q4_OFFLOAD=1` to run the model (next sections).
+
+### Linux
+
+```bash
+# 1. GPU stack: compute-runtime 26.14, IGC 2.32.7, gmmlib 22.10.0 and Level Zero 1.28.2 (.deb packages from the
+#    release pages above), then
+sudo apt install build-essential libclang1-21 curl
+sudo usermod -aG render $USER                      # log in again afterwards
+
+# 2. Rust (rustup; the pinned 1.100.1 toolchain is installed on the first cargo call)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+
+# 3. build
+cd qwen4_35b_a3b.rt
+~/.cargo/bin/cargo build --release                 # produces target/release/q4rt (kernels compiled with ocloc -device ptl)
+./target/release/q4rt probe info                   # prints the GPU the engine sees
+```
+
+---
+
+## Repository layout
+
+```text
+qwen4_35b_a3b.rt/
+├── Cargo.toml, Cargo.lock      Rust workspace; crate versions locked
+├── rust-toolchain.toml         pinned Rust toolchain (1.100.1)
+├── crates/
+│   ├── cli/                    the q4rt binary: decode, serve, probe; golden check
+│   ├── server/                 OpenAI / Anthropic compatible HTTP server: scheduler, slots, /v1/metrics
+│   ├── runtime/                the engine: weights, recorded decode step, prefill, MTP and draft policy,
+│   │   │                       prefix cache, CPU+GPU split, vision tower, KV in CPU memory (kvcpu.rs)
+│   │   └── offload/            MoE offload: expert file and heat file (store), T0 / T1 tiers (cache),
+│   │                           unbuffered reads (io), next-layer expert prediction (predict), GPU budget (budget)
+│   ├── kernels/                build.rs compiles kernels/ (ocloc on Linux, the driver's OpenCL on Windows)
+│   ├── loader/                 safetensors checkpoint access, expected-tensor check
+│   ├── model/                  model shape from config.json
+│   ├── tokenizer/              Qwen4 tokenizer, chat template, response parser (reasoning, tool calls)
+│   ├── vision/                 image preprocessing for the vision tower
+│   ├── ze/                     safe Level Zero wrappers (every unsafe block of the engine is here)
+│   └── ze-sys/                 raw Level Zero bindings (bindgen)
+├── kernels/                    OpenCL C kernels, shared by Linux and Windows
+│   ├── decode/  prefill/       decode step and chunked prefill
+│   ├── moe/                    routed experts (int4 / FP8, DPAS; _t variants read experts through the offload table)
+│   ├── mtp/  vision/           MTP head and vision tower
+│   ├── include/                shared helpers
+│   └── probe/                  hardware probes (q4rt probe)
+├── golden/                     transformers reference outputs for the accuracy gate
+├── tests/p5/                   server tests: OpenAI / Anthropic APIs, batching, agent loop, stress, vision
+├── tools/
+│   ├── build_windows.cmd       Windows build (MSVC environment + cargo)
+│   └── oracle/                 transformers oracle: golden generation, tokenizer / chat / parser parity checks
+├── studio/                     Q4RT Studio desktop client (Tauri 2 + React), see studio/README.md
+└── LICENSE, NOTICE, THIRD_PARTY.md
+```
+
+---
+
+## Windows 11 (MoE offload)
+
+On a Windows 11 Panther Lake laptop the GPU can see only part of system memory (about 16.5 GiB on a 32 GB machine), which does not hold the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the engine keeps the dense weights, the int8 lm_head and the KV cache on the GPU and splits the routed experts into three tiers:
+
+- **T0:** the hottest experts of every layer, resident on the GPU. Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
+- **T1:** a slot cache for the other experts, 1.5 GB by default.
+- **T2:** the expert file on disk (`q4rt_experts_int4.bin`, 18.6 GB including the MTP layer), read with unbuffered I/O so the page cache does not grow.
+
+The MoE kernels read experts through a per-layer address table, so the output is **byte-identical** to the GPU-resident path; only the place the weights live changes. Decode hands each layer's routing over to a host thread, which fills the table and prefetches the next layer's predicted experts; prefill runs layer by layer over all chunks, so each cold expert is read once per prompt. MTP, prompt lookup and multi-slot batching work under offload. Only the int4 checkpoint is supported (FP8 experts are twice as large).
+
+Requirements and build steps: [Windows 11 (tested environment)](#windows-11-tested-environment) and [Build / Windows 11](#windows-11).
+
+### First run
+
+```bat
+set Q4_OFFLOAD=1
+rem the first start writes q4rt_experts_int4.bin and its .meta (layout, fingerprint, checksums) next to the model
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt "Write a haiku about the moon." --n 128
+
+rem optional: record which experts are used on your own prompts; later starts rank T0 by this heat file
+set Q4_EXPERT_HEAT_OUT=..\Qwen4-35B-A3B-GPTQ-Int4\q4rt_expert_heat.bin
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt.txt --n 300
+set Q4_EXPERT_HEAT_OUT=
+```
+
+The expert file is written once. Every start compares its `.meta` with the model and rewrites the file if the model changed; record checksums are verified as experts are read.
+
+### Server
+
+```bat
+set Q4_OFFLOAD=1
+target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000 --max-ctx 8192 --default-temperature 0
+```
+
+`--mtp 2` (the default) and `--slots 4` work as on Linux. A larger `--max-ctx` leaves less room for T0; for long contexts add `Q4_KV_CPU=1` (below).
+
+### Performance (Arc B390 laptop, 32 GB LPDDR5x, int4 group 32)
+
+**Best measured performance, 1K and 4K prompts.** `q4rt decode` on a document-summary prompt, 256 generated tokens, greedy, best run:
+
+| Prompt | Mode | TTFT | TPOT | T0 (resident experts per layer) |
+|---|---|---:|---:|---|
+| 1K (1020 tokens) | plain | 2.32 s | **60.0 ms** (16.7 tok/s) | 137 / 256 = 54% (9.70 GB) |
+| 1K | MTP k=2 + prompt lookup | 2.48 s | **40.5 ms** (24.7 tok/s) | 131 / 256 = 51% (9.50 GB) |
+| 4K (4094 tokens) | plain | 5.23 s | **62.6 ms** (16.0 tok/s) | 137 / 256 = 54% (9.70 GB) |
+| 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms** (21.6 tok/s) | 131 / 256 = 51% (9.50 GB) |
+
+For the shortest TTFT on long prompts use the default T1 / margin and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms).
+
+**Configuration of these runs:**
+
+| Item | Setting |
+|---|---|
+| Variables | `Q4_OFFLOAD=1 Q4_EXPERT_CACHE_GB=2.5 Q4_GPU_MARGIN_GB=0.1`, `--prefill 1024`; plain rows add `Q4_MTP=0 Q4_LOOKUP=0`, MTP rows `--mtp 2` |
+| T0 | sized at startup from the GPU budget (Level Zero reports 17.68 GB, 17.30 GB in use after loading), ranked by a heat file recorded with `Q4_EXPERT_HEAT_OUT` on 12 mixed prompts (code, English and Chinese prose, Q&A) |
+| T1 | 1412 slots, 2.50 GB |
+| Prefetch | top 12 predicted experts of the next layer, 4 I/O threads |
+| Prefill | layer-grouped (each cold expert read once per prompt), PLE rows read in the background |
+| KV cache | 8-bit (KV8, the default with the offload) on the GPU, 0.12 GB for the 8192-position context |
+| MTP | k=2 with prompt-lookup drafts and the calibrated step policy; acceptance 0.80 (1K) / 0.73 (4K) |
+| Off | vision tower, CPU split (no gain: CPU and GPU share the memory bus), `Q4_KV_CPU` |
+| Expert sources (1K plain decode) | T0 73.9%, prefetched 13.4%, T1 9.9%, read while the layer waited 2.8% (0.7 experts per token) |
+
+`Q4_GPU_MARGIN_GB=0.1` leaves less headroom below the GPU limit; keep the default 0.2 if other programs use the GPU.
+
+```bat
+set Q4_OFFLOAD=1& set Q4_EXPERT_CACHE_GB=2.5& set Q4_GPU_MARGIN_GB=0.1
+rem plain
+set Q4_MTP=0& set Q4_LOOKUP=0
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024
+rem MTP
+set Q4_MTP=& set Q4_LOOKUP=
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024 --mtp 2
+```
+
+**Short prompt and long contexts:**
+
+| Case | Value |
+|---|---:|
+| Short prompt (haiku), plain decode | 52.7 ms/token (19.0 tok/s) |
+| Short prompt (haiku), MTP k=2 + prompt lookup | 40.3 ms/token |
+| 128K context (KV on the GPU) | 63 ms/token |
+| 256K context, `Q4_KV_CPU=1` | 58.2 ms/token |
+| 1M context, `Q4_KV_CPU=1` | 88.2 ms/token (11.4 GB of host memory for the KV) |
+
+With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrinks); 512K does not. `Q4_KV_CPU=1` keeps the whole KV cache (8-bit) in ordinary CPU memory and copies only the rows each layer needs into a GPU staging buffer, so T0 keeps its size; the output is byte-identical.
+
+### Options
+
+| Variable | Default | Description |
+|---|---|---|
+| `Q4_OFFLOAD=1` | off | Turn on MoE offload (int4) |
+| `Q4_EXPERT_GPU_RATIO` | auto | Fraction of experts in T0 (0–1); by default the largest that fits the budget |
+| `Q4_GPU_MARGIN_GB` | 0.2 | GPU memory left free when sizing T0 |
+| `Q4_EXPERT_CACHE_GB` | 1.5 | T1 slot cache size |
+| `Q4_EXPERT_PREFETCH` | 12 | Experts predicted and prefetched for the next layer |
+| `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
+| `Q4_EXPERT_FILE` | next to the model | Path of the expert file |
+| `Q4_EXPERT_HEAT` / `Q4_EXPERT_HEAT_OUT` | `q4rt_expert_heat.bin` next to the expert file | Heat file used to rank T0 / written after a `decode` run |
+| `Q4_EXPERT_VERIFY=0` | on | Do not check each expert read against its checksum |
+| `Q4_PF_GROUP` | auto | Layers per prefill group (by default from the T1 size) |
+| `Q4_PF_GROUP_TOKENS` | 16384 | Tokens per prefill super-chunk (longer prompts are split) |
+| `Q4_KV_CPU=1` | off | KV cache in CPU memory, for long contexts |
+| `Q4_KV_CPU_STAGE` | 65536 | Rows of the per-layer GPU staging buffer |
+| `Q4_KV_CPU_CHECK=1` | off | Compare the staged KV against the host copy (debugging) |
+| `Q4_MTP=0` | on | Do not load the MTP layer (frees its experts' budget) |
+| `Q4_VISION=1` | off with offload | Load the vision tower |
+
+### Monitor
+
+Studio's monitor panel has a **MoE offload** section (from `/v1/metrics` and `/v1/metrics/experts`): where expert uses were served from (T0, T1, prefetched, read from disk) overall and per layer, the time spent waiting for reads, and a layer × expert heat map of use counts and current tiers.
+
+---
+
+## Linux: best measured performance
 
 Single request with `--split` (CPU+GPU split).
 
@@ -80,23 +299,9 @@ Single request with `--split` (CPU+GPU split).
 
 ---
 
-## Build
+## Linux: quick start
 
-Requires the Level Zero headers and loader, ocloc (the build compiles the kernels with `ocloc -device ptl`) and libclang (for bindgen).
-
-Tested with (not minimum requirements): Level Zero loader 1.28.2, compute-runtime / ocloc 26.14, IGC 2.32.7,
-libclang 21, Rust 1.100.1 (pinned by `rust-toolchain.toml`).
-
-```bash
-cd qwen4_35b_a3b.rt
-~/.cargo/bin/cargo build --release        # produces target/release/q4rt
-```
-
-Kernels are cached by content, with the ocloc / IGC version in the cache key. The first build compiles every kernel variant and takes a while.
-
----
-
-## Quick start
+The commands below are for Linux. On Windows set `Q4_OFFLOAD=1` first and run `target\release\q4rt.exe` (see [Windows 11 (MoE offload)](#windows-11-moe-offload)); the HTTP API, the command-line options and Studio are the same on both.
 
 ### Start the server (recommended settings)
 
@@ -220,7 +425,7 @@ $VENV tools/oracle/qwen4_oracle.py judge  ../Qwen4-35B-A3B-MXFP8-AutoRound golde
 
 | Variable | Description |
 |---|---|
-| `Q4_KV8=1` | 8-bit KV (Q8_0): half the KV memory, allows 1M contexts |
+| `Q4_KV8=1` | 8-bit KV (Q8_0): half the KV memory, allows 1M contexts. On by default with `Q4_OFFLOAD=1` (`Q4_KV8=0` forces BF16 KV) |
 | `Q4_PLE_MMAP=0` | Put the PLE table in GPU memory (by default it stays in the files and the CPU fetches rows) |
 | `Q4_PLE_PREFETCH=0` | Do not read the PLE table into the page cache in the background after startup |
 | `Q4_HANG_PROBE=1` | Hang diagnosis: if a prefill has not finished after 60 s, print the unfinished kernel and exit |

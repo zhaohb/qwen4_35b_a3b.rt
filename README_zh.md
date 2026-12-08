@@ -4,8 +4,8 @@
 
 **qwen4_35b_a3b.rt** 是为 **Qwen4-35B-A3B** 在 Intel Panther Lake（Xe3）核显上专门写的推理引擎。
 
-- **实现方式：** Rust + Level Zero + OpenCL C kernel（用 ocloc 离线编译）。
-- **权重常驻核显共享内存：** 不做 MoE offload。
+- **实现方式：** Rust + Level Zero + OpenCL C kernel（Linux 上用 ocloc 离线编译，Windows 上由驱动自带的 OpenCL 编译，同一套源码）。
+- **两个平台：** Windows 11 笔记本上用 **MoE offload** 运行 int4 模型：最常用的路由专家常驻 GPU，其余从 NVMe 上的专家文件流式读取（见 [Windows 11（MoE offload）](#windows-11moe-offload)）；Linux 上所有权重常驻核显共享内存。
 - **整步录制回放：** 整个 decode 步录成一条 command list，每步直接重放，类似 CUDA Graph。
 - **CPU 分担：** CPU 计算一部分权重行，用来补 GPU 读带宽的不足。
 - **服务：** 对外提供 OpenAI / Anthropic 兼容的 HTTP 服务，支持工具调用、思考内容、图像输入、MTP 投机解码、prefix cache，以及 8 路连续批处理。
@@ -15,7 +15,7 @@
 | 模型 | 量化 | 说明 |
 |---|---|---|
 | [intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound) | 路由专家与 PLE 表为 MXFP8（E4M3 + E8M0，auto-round RTN），其余 BF16 | 主基线，输出过 golden gate（对 transformers 5.26 fp32 判定） |
-| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 路由专家为 GPTQ int4（group 128），MTP 专家与 PLE 表 BF16，其余 BF16 | 更快；输出与 FP8 语义一致，不保证逐字相同 |
+| [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | 路由专家为 GPTQ int4（group 128；较新的版本是 group 32，MoE offload 路径支持），MTP 专家与 PLE 表 BF16，其余 BF16 | 更快；输出与 FP8 语义一致，不保证逐字相同 |
 
 两者都由原始模型 [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 量化而来。下载后放在仓库的上一级目录，例如 `../Qwen4-35B-A3B-GPTQ-Int4`。
 
@@ -25,18 +25,236 @@
 
 ## 硬件与软件要求
 
-| 项目 | 要求 |
+支持两个平台。**Windows 11** 上通过 MoE offload 运行 int4 checkpoint（见[下文](#windows-11moe-offload)），适合 GPU 可见内存较小的机器。**Linux** 上所有权重常驻 GPU 可见内存，两种 checkpoint 和全部功能都能用。下面两张表是本 README 中所有数据的实测环境：列出的是测试过的版本，不是最低版本。
+
+两者共同的要求：**Intel Panther Lake（Xe3）核显**。kernel 用到 bf16/fp16 DPAS 和 2D block IO，按 `-device ptl` 编译；其他 GPU 未测试。内存带宽直接决定 decode 速度。
+
+### Windows 11（实测环境）
+
+| 项目 | 实测版本 |
 |---|---|
-| GPU | **Intel Panther Lake（Xe3）核显**：kernel 用 `ocloc -device ptl` 编译，用到 bf16/fp16 DPAS 和 2D block IO；其他 GPU 未测试 |
-| CPU | CPU split（`--split`）用 AVX2；CPU 核数和内存带宽越少，split 的收益越小 |
-| 内存 | int4 需要约 33 GB 给 GPU（权重 24.9 GB + 8 路 KV 8 GB），PLE 表另需约 41 GB 页缓存才能达到下面的速度；内存带宽直接决定 decode 速度 |
-| 操作系统 | Linux，xe 驱动需要支持 PTL 核显 |
-| GPU 软件栈 | Level Zero 头文件和 loader，以及支持 `-device ptl` 的 ocloc |
-| 工具链 | Rust，由 `rust-toolchain.toml` 固定，rustup 会自动安装；依赖版本由 `Cargo.lock` 固定 |
+| 机器 | Core Ultra X7 358H 笔记本，Arc B390 核显，32 GB LPDDR5x-9600（GPU 可见约 16.5 GiB） |
+| 操作系统 | Windows 11 家庭版 26H2（build 26300） |
+| GPU 驱动 | Intel Arc 显卡驱动 **32.0.101.8509**（自带 Level Zero loader `ze_loader.dll` 和构建时使用的 OpenCL 编译器；Windows 上没有 ocloc） |
+| Level Zero SDK | [oneapi-src/level-zero releases](https://github.com/oneapi-src/level-zero/releases) 中的 `level-zero-win-sdk-1.28.2.zip`（头文件和 `ze_loader.lib`） |
+| C++ 工具链 | Visual Studio Build Tools 2026（**18.2**），工作负载"使用 C++ 的桌面开发"：MSVC **14.50.35717**，Windows SDK **10.0.26100.0** |
+| bindgen | libclang **18.1.1**，`pip install libclang` 安装（Python 3.13） |
+| Rust | **1.100.1**（MSVC 主机 `x86_64-pc-windows-msvc`），由 `rust-toolchain.toml` 固定；rustup 1.29.1 |
+| 磁盘 | NVMe，模型旁边留约 19 GB 放专家文件（18.6 GB） |
+| 模型 | 仅 int4（FP8 专家大一倍） |
+
+### Linux（实测环境）
+
+| 项目 | 实测版本 |
+|---|---|
+| 机器 | Core Ultra X7 368H，Arc B390 核显，96 GB LPDDR5x-10667 |
+| 内存需求 | int4：GPU 约 33 GB（权重 24.9 GB + 8 路 KV 8 GB），另需约 41 GB 页缓存放 PLE 表；FP8：权重 40.7 GB |
+| CPU split | `--split` 用 AVX2；CPU 核数和内存带宽越少，收益越小 |
+| 操作系统 / 内核 | Ubuntu 26.04 LTS，Linux 7.0.2，内核自带的 `xe` 驱动 |
+| GPU 运行时 | Intel compute-runtime **26.14.37833.4**：`libze-intel-gpu1`、`libze-intel-gpu-dev`、`intel-opencl-icd`、`intel-ocloc`、`intel-ocloc-dev` |
+| GPU 编译器 | IGC **2.32.7**（`libigc2`、`libigc-tools`、`libigc-dev`），gmmlib **22.10.0**（`libigdgmm12`、`libigdgmm-dev`） |
+| Level Zero | loader 和头文件 **1.28.2**（`libze1`、`libze-dev`） |
+| bindgen | libclang **21.1.8**（`libclang1-21`） |
+| C 工具链 | gcc **15.2**（`build-essential`；构建时从 gcc 取 C 头文件） |
+| Rust | **1.100.1**，由 `rust-toolchain.toml` 固定（rustup 1.29.3 自动安装）；依赖版本由 `Cargo.lock` 固定 |
+| 权限 | 用户在 `render` 组（访问 `/dev/dri/renderD*`） |
+
+Ubuntu 26.04 自带源里的 compute-runtime 是 26.05，我们没有测试过；上面的版本来自 [intel/compute-runtime releases](https://github.com/intel/compute-runtime/releases)（每个 release 列出了配套的 IGC 和 gmmlib 版本）和 [oneapi-src/level-zero releases](https://github.com/oneapi-src/level-zero/releases)。
 
 ---
 
-## 最佳性能（实测）
+## 构建
+
+第一次构建会编译所有 kernel 变体，需要一些时间。kernel 按内容缓存，缓存键里包含编译器版本。
+
+### Windows 11
+
+1. 安装 Intel Arc 显卡驱动，以及 Visual Studio Build Tools，勾选"使用 C++ 的桌面开发"（含 MSVC 和 Windows SDK）。
+2. 用 `rustup-init.exe` 安装 Rust（默认主机 `x86_64-pc-windows-msvc`）。
+3. 解压 `level-zero-win-sdk-1.28.2.zip`，例如到 `C:\level-zero-sdk`（里面有 `include\` 和 `lib\`）。
+4. 安装 libclang：`pip install libclang`；`libclang.dll` 在 `<python>\Lib\site-packages\clang\native`。
+5. 在普通 `cmd` 窗口中构建：
+
+```bat
+set Q4_ZE_SDK=C:\level-zero-sdk
+set LIBCLANG_PATH=C:\path\to\python\Lib\site-packages\clang\native
+cd qwen4_35b_a3b.rt
+tools\build_windows.cmd
+target\release\q4rt.exe probe info
+```
+
+`tools\build_windows.cmd` 用 vswhere 找到最新的 Build Tools，加载 x64 MSVC 环境（`vcvars64.bat`），然后执行 `cargo build --release`（额外参数原样传给 cargo）。kernel 用和 Linux 相同的 `.cl` 源码，由驱动自带的 OpenCL 编译器编译。产物是 `target\release\q4rt.exe`；运行模型需要 `Q4_OFFLOAD=1`（见后面几节）。
+
+### Linux
+
+```bash
+# 1. GPU 软件栈：compute-runtime 26.14、IGC 2.32.7、gmmlib 22.10.0、Level Zero 1.28.2（从上面的 release 页面下载 .deb 安装），然后
+sudo apt install build-essential libclang1-21 curl
+sudo usermod -aG render $USER                      # 之后重新登录
+
+# 2. Rust（rustup；第一次调用 cargo 时自动安装固定的 1.100.1）
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+
+# 3. 构建
+cd qwen4_35b_a3b.rt
+~/.cargo/bin/cargo build --release                 # 生成 target/release/q4rt（kernel 用 ocloc -device ptl 编译）
+./target/release/q4rt probe info                   # 打印引擎看到的 GPU
+```
+
+---
+
+## 项目目录
+
+```text
+qwen4_35b_a3b.rt/
+├── Cargo.toml, Cargo.lock      Rust workspace；依赖版本已锁定
+├── rust-toolchain.toml         固定的 Rust 工具链（1.100.1）
+├── crates/
+│   ├── cli/                    q4rt 可执行文件：decode、serve、probe；golden 校验
+│   ├── server/                 OpenAI / Anthropic 兼容的 HTTP 服务：调度、slot、/v1/metrics
+│   ├── runtime/                引擎本体：权重、录制回放的 decode 步、prefill、MTP 和 draft 策略、
+│   │   │                       prefix cache、CPU+GPU split、视觉塔、KV 放 CPU 内存（kvcpu.rs）
+│   │   └── offload/            MoE offload：专家文件和热度文件（store）、T0 / T1 分层（cache）、
+│   │                           无缓冲读盘（io）、下一层专家预测（predict）、GPU 预算（budget）
+│   ├── kernels/                build.rs 编译 kernels/（Linux 用 ocloc，Windows 用驱动自带的 OpenCL）
+│   ├── loader/                 safetensors checkpoint 读取、张量清单检查
+│   ├── model/                  从 config.json 读取模型结构
+│   ├── tokenizer/              Qwen4 分词器、chat 模板、回复解析（思考内容、工具调用）
+│   ├── vision/                 视觉塔的图像预处理
+│   ├── ze/                     Level Zero 的安全封装（引擎所有 unsafe 代码都在这里）
+│   └── ze-sys/                 Level Zero 原始绑定（bindgen）
+├── kernels/                    OpenCL C kernel，Linux 和 Windows 共用
+│   ├── decode/  prefill/       decode 步和分块 prefill
+│   ├── moe/                    路由专家（int4 / FP8，DPAS；_t 版本通过 offload 地址表读专家）
+│   ├── mtp/  vision/           MTP 头和视觉塔
+│   ├── include/                公共头文件
+│   └── probe/                  硬件探针（q4rt probe）
+├── golden/                     transformers 参考输出，用于精度回归
+├── tests/p5/                   服务端测试：OpenAI / Anthropic API、批处理、agent 循环、压力、视觉
+├── tools/
+│   ├── build_windows.cmd       Windows 构建脚本（MSVC 环境 + cargo）
+│   └── oracle/                 transformers oracle：生成 golden、分词 / chat / 解析一致性检查
+├── studio/                     Q4RT Studio 桌面客户端（Tauri 2 + React），见 studio/README.md
+└── LICENSE, NOTICE, THIRD_PARTY.md
+```
+
+---
+
+## Windows 11（MoE offload）
+
+Windows 11 的 Panther Lake 笔记本上，GPU 只能看到一部分系统内存（32 GB 的机器约 16.5 GiB），放不下 24.9 GB 的 int4 权重。设置 `Q4_OFFLOAD=1` 后，稠密权重、int8 lm_head 和 KV cache 留在 GPU 上，路由专家分成三层：
+
+- **T0：** 每层最常用的专家，常驻 GPU。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
+- **T1：** 其余专家的槽位缓存，默认 1.5 GB。
+- **T2：** 磁盘上的专家文件（`q4rt_experts_int4.bin`，含 MTP 层共 18.6 GB），用无缓冲 I/O 读取，页缓存不增长。
+
+MoE kernel 通过每层一张地址表读专家，所以输出与全常驻路径**逐字节一致**，变的只是权重存放的位置。decode 时每层的路由结果交给一个主机线程，由它填地址表，并预取下一层预测会用到的专家；prefill 按层处理所有 chunk，每个冷专家每个 prompt 只读一次。offload 下 MTP、prompt lookup 和多 slot 批处理都能用。只支持 int4 checkpoint（FP8 专家大一倍）。
+
+要求和构建步骤见 [Windows 11（实测环境）](#windows-11实测环境) 和 [构建 / Windows 11](#windows-11)。
+
+### 第一次运行
+
+```bat
+set Q4_OFFLOAD=1
+rem 第一次启动会在模型旁边写出 q4rt_experts_int4.bin 和 .meta（布局、指纹、校验和）
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt "Write a haiku about the moon." --n 128
+
+rem 可选：用自己的 prompt 统计专家使用情况，之后启动时 T0 按这个热度文件排序
+set Q4_EXPERT_HEAT_OUT=..\Qwen4-35B-A3B-GPTQ-Int4\q4rt_expert_heat.bin
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt.txt --n 300
+set Q4_EXPERT_HEAT_OUT=
+```
+
+专家文件只写一次。每次启动都会用 `.meta` 对照模型，模型变了就重写；读专家时逐条核对校验和。
+
+### 服务
+
+```bat
+set Q4_OFFLOAD=1
+target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000 --max-ctx 8192 --default-temperature 0
+```
+
+`--mtp 2`（默认）和 `--slots 4` 与 Linux 上用法相同。`--max-ctx` 越大，T0 能用的空间越小；长上下文请加 `Q4_KV_CPU=1`（见下）。
+
+### 性能（Arc B390 笔记本，32 GB LPDDR5x，int4 group 32）
+
+**1K 和 4K prompt 的最佳实测性能。** 用 `q4rt decode` 跑文档总结 prompt，生成 256 个 token，greedy，取最好的一次：
+
+| Prompt | 模式 | TTFT | TPOT | T0（每层常驻专家） |
+|---|---|---:|---:|---|
+| 1K（1020 token） | 普通 | 2.32 s | **60.0 ms**（16.7 tok/s） | 137 / 256 = 54%（9.70 GB） |
+| 1K | MTP k=2 + prompt lookup | 2.48 s | **40.5 ms**（24.7 tok/s） | 131 / 256 = 51%（9.50 GB） |
+| 4K（4094 token） | 普通 | 5.23 s | **62.6 ms**（16.0 tok/s） | 137 / 256 = 54%（9.70 GB） |
+| 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms**（21.6 tok/s） | 131 / 256 = 51%（9.50 GB） |
+
+长 prompt 想要最短 TTFT，用默认的 T1 / 余量，加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms）。
+
+**这些测试的配置：**
+
+| 项目 | 设置 |
+|---|---|
+| 变量 | `Q4_OFFLOAD=1 Q4_EXPERT_CACHE_GB=2.5 Q4_GPU_MARGIN_GB=0.1`，`--prefill 1024`；普通模式另加 `Q4_MTP=0 Q4_LOOKUP=0`，MTP 模式加 `--mtp 2` |
+| T0 | 启动时按 GPU 预算自动计算（Level Zero 报告 17.68 GB，加载后用了 17.30 GB），按热度文件排序；热度文件用 `Q4_EXPERT_HEAT_OUT` 在 12 个混合 prompt（代码、中英文写作、问答）上统计 |
+| T1 | 1412 个槽位，2.50 GB |
+| 预取 | 下一层预测的前 12 个专家，4 个 I/O 线程 |
+| Prefill | 按层分组（每个冷专家每个 prompt 只读一次），PLE 行在后台读取 |
+| KV cache | 8-bit（KV8，offload 下默认开启），放在 GPU 上，8192 位置的上下文占 0.12 GB |
+| MTP | k=2，开启 prompt lookup 和校准过的步数策略；接受率 0.80（1K）/ 0.73（4K） |
+| 关闭 | 视觉塔，CPU split（CPU 和 GPU 共用内存总线，没有收益），`Q4_KV_CPU` |
+| 专家来源（1K 普通 decode） | T0 73.9%，提前预取 13.4%，T1 9.9%，等待读盘 2.8%（每 token 0.7 个专家） |
+
+`Q4_GPU_MARGIN_GB=0.1` 离 GPU 上限更近；如果还有其他程序在用 GPU，请保留默认的 0.2。
+
+```bat
+set Q4_OFFLOAD=1& set Q4_EXPERT_CACHE_GB=2.5& set Q4_GPU_MARGIN_GB=0.1
+rem 普通模式
+set Q4_MTP=0& set Q4_LOOKUP=0
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024
+rem MTP 模式
+set Q4_MTP=& set Q4_LOOKUP=
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024 --mtp 2
+```
+
+**短 prompt 和长上下文：**
+
+| 场景 | 数值 |
+|---|---:|
+| 短 prompt（haiku），普通 decode | 52.7 ms/token（19.0 tok/s） |
+| 短 prompt（haiku），MTP k=2 + prompt lookup | 40.3 ms/token |
+| 128K 上下文（KV 在 GPU） | 63 ms/token |
+| 256K 上下文，`Q4_KV_CPU=1` | 58.2 ms/token |
+| 1M 上下文，`Q4_KV_CPU=1` | 88.2 ms/token（KV 占 11.4 GB 主机内存） |
+
+KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K 放不下。`Q4_KV_CPU=1` 把整个 KV cache（8-bit）放在普通 CPU 内存里，每层只把需要的行拷进 GPU 上的 staging buffer，T0 大小不受影响，输出逐字节一致。
+
+### 选项
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `Q4_OFFLOAD=1` | 关 | 打开 MoE offload（int4） |
+| `Q4_EXPERT_GPU_RATIO` | 自动 | T0 中专家的比例（0–1）；默认取预算能放下的最大值 |
+| `Q4_GPU_MARGIN_GB` | 0.2 | 计算 T0 时留出的 GPU 内存余量 |
+| `Q4_EXPERT_CACHE_GB` | 1.5 | T1 槽位缓存大小 |
+| `Q4_EXPERT_PREFETCH` | 12 | 为下一层预测并预取的专家数 |
+| `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
+| `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |
+| `Q4_EXPERT_HEAT` / `Q4_EXPERT_HEAT_OUT` | 专家文件旁的 `q4rt_expert_heat.bin` | T0 排序用的热度文件 / `decode` 运行后写出的热度文件 |
+| `Q4_EXPERT_VERIFY=0` | 开 | 读专家时不核对校验和 |
+| `Q4_PF_GROUP` | 自动 | prefill 每组的层数（默认按 T1 大小算） |
+| `Q4_PF_GROUP_TOKENS` | 16384 | prefill 超级块的 token 数（更长的 prompt 会切开） |
+| `Q4_KV_CPU=1` | 关 | KV cache 放在 CPU 内存，用于长上下文 |
+| `Q4_KV_CPU_STAGE` | 65536 | 每层 GPU staging buffer 的行数 |
+| `Q4_KV_CPU_CHECK=1` | 关 | 把 staging 中的 KV 与主机上的副本对比（调试用） |
+| `Q4_MTP=0` | 开 | 不加载 MTP 层（腾出它的专家占用的预算） |
+| `Q4_VISION=1` | offload 时关 | 加载视觉塔 |
+
+### 监控
+
+Studio 的监控面板有 **MoE offload** 一节（数据来自 `/v1/metrics` 和 `/v1/metrics/experts`）：专家调用分别来自哪里（T0、T1、预取、读盘），整体和每层的占比，等待读盘的时间，以及"层 × 专家"的热力图，显示使用次数和当前所在层级。
+
+---
+
+## Linux：最佳性能（实测）
 
 单路请求，`--split`（CPU+GPU split）。
 
@@ -80,23 +298,9 @@
 
 ---
 
-## 构建
+## Linux：快速开始
 
-需要 Level Zero 头文件和 loader、ocloc（构建时用 `ocloc -device ptl` 编译 kernel），以及 libclang（bindgen 用）。
-
-测试所用版本（不是最低要求）：Level Zero loader 1.28.2，compute-runtime / ocloc 26.14，IGC 2.32.7，libclang 21，
-Rust 1.100.1（由 `rust-toolchain.toml` 固定）。
-
-```bash
-cd qwen4_35b_a3b.rt
-~/.cargo/bin/cargo build --release        # 生成 target/release/q4rt
-```
-
-kernel 按内容寻址缓存，缓存 key 里带 ocloc / IGC 版本号。第一次构建会编译所有 kernel 变体，耗时较长。
-
----
-
-## 快速开始
+下面的命令以 Linux 为例。Windows 上先 `set Q4_OFFLOAD=1`，可执行文件是 `target\release\q4rt.exe`（见 [Windows 11（MoE offload）](#windows-11moe-offload)）；HTTP 接口、命令行参数和 Studio 两边相同。
 
 ### 启动服务（推荐配置）
 
@@ -220,7 +424,7 @@ $VENV tools/oracle/qwen4_oracle.py judge  ../Qwen4-35B-A3B-MXFP8-AutoRound golde
 
 | 变量 | 说明 |
 |---|---|
-| `Q4_KV8=1` | 8-bit KV（Q8_0），KV 减半，可以开到 1M 上下文 |
+| `Q4_KV8=1` | 8-bit KV（Q8_0），KV 减半，可以开到 1M 上下文。`Q4_OFFLOAD=1` 时默认开启（`Q4_KV8=0` 强制 BF16 KV） |
 | `Q4_PLE_MMAP=0` | 把 PLE 表放进 GPU 内存（默认留在文件里，由 CPU 取行） |
 | `Q4_PLE_PREFETCH=0` | 关闭启动后在后台把 PLE 表读进页缓存 |
 | `Q4_HANG_PROBE=1` | 卡死诊断：prefill 等 60 s 没完成时，打印未完成的 kernel 并退出 |
