@@ -166,10 +166,25 @@ export interface ServerMetrics {
   prefill: { slot: number; chunksLeft: number | null } | null;
   running: { slot: number; prompt: number | null; produced: number | null; cached: number | null; greedy: boolean }[];
   stepMs: number[]; stepRows: number[]; tokS: number | null; requestsTotal: number | null; tokensTotal: number | null; uptimeS: number | null;
+  offload: OffloadMetrics | null;
+}
+/** Expert uses by where the expert was: T0 (resident), T1 (slot cache), a prefetched slot, a read from disk at the handoff. */
+export interface TierUses { t0: number; t1: number; prefetched: number; disk: number }
+export interface OffloadMetrics {
+  uses: TierUses; prefetchReads: number | null; stallS: number | null; layers: number | null; experts: number | null; t0PerLayer: number | null;
+  heatRanked: boolean; t1Slots: number | null; t1Used: number | null; t0Gb: number | null; t1Gb: number | null; budgetGb: number | null; allocatedGb: number | null;
+  /** shares (%) over the last interval with work, and the read wait in ms per second */
+  recent: (TierUses & { uses: number; stallMsPerS: number | null }) | null;
+  /** nothing ran since the previous sample */
+  idle?: boolean;
+}
+export interface ExpertsSnapshot {
+  available: boolean; at: number; reason?: string; message?: string;
+  layers?: number; experts?: number; counts?: number[][]; tiers?: number[][]; layerUses?: number[][];
 }
 export interface MonitorSnapshot {
   connectionId: string; url: string; root: string; at: number; latencyMs: number | null;
   available: boolean; reason: null | 'no-endpoint' | 'unreachable' | 'http' | 'bad-json'; status: number | null; message: string | null;
   metrics: ServerMetrics | null; slots: SlotState[];
-  history: { t: number; tokS: number | null; stepMs: number | null; busy: number | null; waiting: number | null }[];
+  history: { t: number; tokS: number | null; stepMs: number | null; busy: number | null; waiting: number | null; diskPct?: number | null; stallMsPerS?: number | null }[];
 }

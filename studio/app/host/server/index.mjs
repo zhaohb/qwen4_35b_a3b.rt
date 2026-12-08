@@ -202,6 +202,7 @@ async function route(req, res) {
 
   // -- monitor (q4rt GET {base}/metrics) --------------------------------------------------------------------------
   if (path === '/api/monitor' && method === 'GET') return sendJson(res, 200, await monitor.snapshot(url.searchParams.get('connectionId') ?? settings.get().defaultConnectionId));
+  if (path === '/api/monitor/experts' && method === 'GET') return sendJson(res, 200, await monitor.experts(url.searchParams.get('connectionId') ?? settings.get().defaultConnectionId));
 
   // -- files for previews (the agent's `present`, files in the workspace) ------------------------------------------
   if (path === '/api/file' && method === 'GET') {

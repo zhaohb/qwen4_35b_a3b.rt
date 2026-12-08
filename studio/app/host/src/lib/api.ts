@@ -1,4 +1,4 @@
-import type { Chat, ChatSummary, Connection, ModelInfo, Settings, ToolGroup, AgentStatus, EngineInfo, UsageSummary, Frame, SkillsList, SkillDetail, MonitorSnapshot } from './types';
+import type { Chat, ChatSummary, Connection, ModelInfo, Settings, ToolGroup, AgentStatus, EngineInfo, UsageSummary, Frame, SkillsList, SkillDetail, MonitorSnapshot, ExpertsSnapshot } from './types';
 
 export class ApiError extends Error {
   constructor(message: string, public status: number, public code?: string) { super(message); }
@@ -36,6 +36,7 @@ export const api = {
   updateSkill: (id: string, s: { name?: string; description?: string; body?: string; enabled?: boolean }) => call<SkillDetail>('PUT', `/api/skills/${encodeURIComponent(id)}`, s),
   deleteSkill: (id: string) => call<{ ok: boolean; backupDir: string }>('DELETE', `/api/skills/${encodeURIComponent(id)}`),
   monitor: (connectionId: string) => call<MonitorSnapshot>('GET', `/api/monitor?connectionId=${encodeURIComponent(connectionId)}`),
+  monitorExperts: (connectionId: string) => call<ExpertsSnapshot>('GET', `/api/monitor/experts?connectionId=${encodeURIComponent(connectionId)}`),
   storage: () => call<{ dataDir: string; chats: number; chatBytes: number; totalBytes: number; agentBytes: number }>('GET', '/api/storage'),
 };
 

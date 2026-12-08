@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import type { Connection, Message, MonitorSnapshot, SlotState, UsageSummary } from '../lib/types';
 import { useI18n } from '../i18n';
+import { OffloadMonitor } from './OffloadMonitor';
 
 /**
  * Monitor: a live view of the q4rt server (`GET {base}/metrics`, polled every second while the panel is open) next to what this app measured
@@ -139,6 +140,7 @@ export function MonitorPanel({ connection, messages, onClose }: { connection: Co
                 <Spark label={t('Last 64 steps (ms each)')} unit="ms" values={m.stepMs} />
               </div>
             </section>
+            {m.offload && connection ? <OffloadMonitor connectionId={connection.id} o={m.offload} history={hist} /> : null}
             <section className="card">
               <div className="card-head"><h3>{t('Totals')}</h3></div>
               <div className="totals">

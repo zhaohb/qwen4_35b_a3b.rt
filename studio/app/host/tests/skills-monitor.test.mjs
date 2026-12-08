@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSkills, scanRoot } from '../server/skills.mjs';
-import { normalizeMetrics, slotStates, createMonitor } from '../server/monitor.mjs';
+import { normalizeMetrics, slotStates, createMonitor, normalizeOffload, offloadRecent, normalizeExperts } from '../server/monitor.mjs';
 import { buildProfile } from '../server/agent/profile.mjs';
 import { TOOL_GROUPS } from '../server/agent/tools-catalog.mjs';
 
@@ -155,4 +155,31 @@ test('agent text: a later model request starts a new paragraph', async () => {
   assert.equal(text('a1', ' Still first.'), ' Still first.');
   assert.equal(text('a2', 'Second request.'), '\n\nSecond request.');
   assert.equal(text('a3', '\nalready a line'), '\nalready a line');
+});
+
+test('monitor: MoE offload totals, shares between two samples, per-expert detail', async () => {
+  const o1 = { uses: { t0: 900, t1: 50, prefetched: 10, disk: 40 }, stall_s: 1.0, t0_per_layer: 145, t1_slots: 847, t1_used: 800, heat_ranked: true, budget_gb: 17.68 };
+  const a = normalizeOffload(o1);
+  assert.equal(a.t0PerLayer, 145); assert.equal(a.heatRanked, true); assert.deepEqual(a.uses, { t0: 900, t1: 50, prefetched: 10, disk: 40 });
+  assert.equal(normalizeOffload(null), null); assert.equal(normalizeOffload({}), null);
+  assert.equal(normalizeMetrics({ ...sample }).offload, null, 'no offload field: null');
+  const b = normalizeOffload({ ...o1, uses: { t0: 990, t1: 55, prefetched: 15, disk: 40 }, stall_s: 1.5 });
+  const r = offloadRecent(a, b, 1000);
+  assert.equal(r.uses, 100); assert.equal(r.t0, 90); assert.equal(r.disk, 0); assert.equal(r.stallMsPerS, 500);
+  assert.equal(offloadRecent(b, b, 1000), null, 'idle');
+  assert.equal(offloadRecent(b, a, 1000), null, 'counters went back: restart');
+  const e = normalizeExperts({ layers: 2, experts: 3, counts: [[1, 2, 3], [4, 5]], tiers: [[0, 1, 2]], layer_uses: [[1, 2, 3, 4]] });
+  assert.deepEqual(e.counts, [[1, 2, 3], [4, 5, 0]]); assert.deepEqual(e.tiers, [[0, 1, 2], [2, 2, 2]]); assert.deepEqual(e.layerUses[1], [0, 0, 0, 0]);
+  assert.equal(normalizeExperts({ layers: 0, experts: 3 }), null);
+  // through the monitor: recent shares and the history sample
+  let t = 0, body = { ...sample, offload: o1 };
+  const conn = { id: 'c', baseUrl: 'http://h:8011/v1', apiKey: '' };
+  const fetchImpl = async url => ({ status: 200, ok: true, text: async () => JSON.stringify(url.endsWith('/experts') ? { layers: 1, experts: 2, counts: [[3, 4]], tiers: [[0, 2]], layer_uses: [[3, 0, 0, 4]] } : body) });
+  const mon = createMonitor({ providers: { must: () => conn }, fetchImpl, now: () => t });
+  await mon.snapshot('c');
+  body = { ...sample, offload: { ...o1, uses: { t0: 990, t1: 55, prefetched: 15, disk: 40 }, stall_s: 1.5 } };
+  t += 1000; const s = await mon.snapshot('c');
+  assert.equal(s.metrics.offload.recent.t0, 90); assert.equal(s.history.at(-1).stallMsPerS, 500);
+  const x = await mon.experts('c');
+  assert.equal(x.available, true); assert.deepEqual(x.layerUses, [[3, 0, 0, 4]]);
 });
