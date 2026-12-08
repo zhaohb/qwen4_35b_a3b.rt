@@ -1,0 +1,379 @@
+//! MoE expert offload (Q4_OFFLOAD=1, int4 experts only): the routed experts live in an expert file; the
+//! GPU reads them through per-layer expert tables of record addresses, filled by the host per layer.
+//!
+//! - [`store`]: the expert file (one record per expert) and the heat file (use counts: the T0 ranking);
+//! - [`cache`]: T0 (the most used share of each layer, resident), T1 (a slot cache) and the tables;
+//! - [`io`]: unbuffered reads on a thread pool;
+//! - [`predict`]: early routing on the CPU (the next layer's likely experts).
+//!
+//! Decode: after each layer's router the replayed list signals `ready[l]` (barrier) and waits for `done[l]`; the host
+//! reads the k selected ids, makes them resident (misses read in parallel; prefetched ones usually already in) and
+//! writes their table entries, then signals. Then it predicts layer l + 1's experts from layer l's MoE input and
+//! starts reading the missing ones while the GPU runs on. Chunks: the host syncs after the layer's routing and makes
+//! every expert of the chunk resident. Only addresses change: the outputs equal the all-resident run bit for bit.
+
+pub mod budget;
+mod cache;
+mod io;
+mod predict;
+mod store;
+
+pub use io::open_unbuffered;
+pub use store::{expert_file, rec_bytes};
+
+use anyhow::{Result, bail};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::time::Duration;
+use ze::{Buf, Gpu};
+
+/// The expert file and the layer shape, from the loader.
+pub struct OffloadSrc {
+    pub path: PathBuf,
+    /// Layers with int4 experts in the expert file (0 .. nl): the backbone's nt, then the MTP layer when the
+    /// checkpoint has one (index nt, loaded or not); experts per layer.
+    pub nl: usize,
+    pub nt: usize,
+    pub ne: usize,
+    /// GPTQ group and record bytes.
+    pub group: usize,
+    pub rec: usize,
+    /// Record checksums (store::sum64), checked on every read unless Q4_EXPERT_VERIFY=0.
+    pub sums: std::sync::Arc<Vec<u64>>,
+}
+
+/// A read stuck this long means a dead disk or driver: fail the step.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub use cache::Stats;
+
+/// What a monitor shows (published by the engine about twice a second; read by other threads, e.g. the server's
+/// /v1/metrics handlers).
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub layers: usize,
+    pub experts: usize,
+    pub stats: Stats,
+    /// Per layer: uses from T0, T1, prefetched slots, reads at the handoff.
+    pub layer_stats: Vec<[u64; 4]>,
+    /// Uses per (layer, expert) since the start.
+    pub counts: Vec<u64>,
+    /// Where every expert is: 0 T0, 1 T1, 2 the expert file.
+    pub tiers: Vec<u8>,
+    pub t0_per_layer: usize,
+    pub t0_bytes: u64,
+    pub t1_slots: usize,
+    pub t1_used: usize,
+    pub t1_bytes: u64,
+    pub budget: u64,
+    pub allocated: u64,
+    pub heat_ranked: bool,
+}
+
+/// Seconds between published snapshots.
+const PUBLISH_S: f64 = 0.5;
+
+pub struct Offload<'g> {
+    pub nl: usize,
+    /// Backbone layers (the decode / chunk handoffs); a layer nt is the MTP layer.
+    pub nt: usize,
+    pub ne: usize,
+    pub group: usize,
+    /// Experts per layer not in T0 (set by prepare), and T1 slots.
+    cold: Cell<usize>,
+    nslots: usize,
+    rec: usize,
+    /// Every layer's experts, most used first (heat file; else by id): T0 takes a prefix.
+    order: Vec<Vec<usize>>,
+    heat: bool,
+    gpu: &'g Gpu,
+    t0_done: Cell<bool>,
+    budget: Cell<u64>,
+    monitor: std::sync::Arc<std::sync::Mutex<Snapshot>>,
+    published: Cell<std::time::Instant>,
+    h: usize,
+    /// Experts predicted per layer (0: no prefetch).
+    pf_k: usize,
+    predictor: predict::Predictor,
+    pub ready: Vec<ze::Event<'g>>,
+    pub done: Vec<ze::Event<'g>>,
+    // after the events: fields drop in order
+    _evp: ze::EventPool<'g>,
+    cache: RefCell<cache::Cache<'g>>,
+    heat_path: PathBuf,
+}
+
+impl<'g> Offload<'g> {
+    /// T1, the tables and the handoff events; T0 comes with [`Offload::prepare`], once the engine's other buffers
+    /// exist. Settings: Q4_EXPERT_CACHE_GB (T1, 1.5), Q4_EXPERT_PREFETCH (experts predicted per layer, 12; 0 = off),
+    /// Q4_EXPERT_IO_THREADS (4). `routers`: every layer's router rows (bf16 [ne][h], host-readable).
+    pub fn new(gpu: &'g Gpu, src: &OffloadSrc, routers: Vec<usize>, h: usize) -> Result<Offload<'g>> {
+        let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (nl, ne) = (src.nl, src.ne);
+        anyhow::ensure!(routers.len() == nl, "offload: {} router pointers for {nl} layers", routers.len());
+        let nslots = ((envf("Q4_EXPERT_CACHE_GB", 1.5) * 1e9) as usize / src.rec).max(64);
+        let pf_k = envu("Q4_EXPERT_PREFETCH", 12).min(ne);
+        let threads = envu("Q4_EXPERT_IO_THREADS", 4);
+        // T0 order: each layer's most used experts first (heat file), else the lowest ids
+        let heat_path = store::heat_path(&src.path);
+        let heat = store::read_heat(&heat_path, nl, ne)?;
+        let order: Vec<Vec<usize>> = (0..nl)
+            .map(|l| {
+                let mut order: Vec<usize> = (0..ne).collect();
+                if let Some(h) = &heat {
+                    order.sort_by_key(|&e| (std::cmp::Reverse(h[l * ne + e]), e));
+                }
+                order
+            })
+            .collect();
+        let verify = std::env::var("Q4_EXPERT_VERIFY").map_or(true, |v| v != "0");
+        let io = io::Io::new(&src.path, threads, verify.then(|| (src.sums.clone(), src.rec)))?;
+        let cache = cache::Cache::new(gpu, nl, ne, src.rec, nslots, io)?;
+        eprintln!("offload: T1 {nslots} slots ({:.2} GB), prefetch top {pf_k}, {threads} I/O threads; T0 by {} after the other buffers", cache.t1_bytes() as f64 / 1e9, if heat.is_some() { "heat" } else { "id" });
+        let evp = gpu.event_pool((2 * nl) as u32, false)?;
+        let ready = (0..nl).map(|i| evp.event(i as u32)).collect::<ze::Result<Vec<_>>>()?;
+        let done = (0..nl).map(|i| evp.event((nl + i) as u32)).collect::<ze::Result<Vec<_>>>()?;
+        Ok(Offload {
+            nl,
+            nt: src.nt,
+            ne,
+            group: src.group,
+            cold: Cell::new(ne),
+            nslots,
+            rec: src.rec,
+            order,
+            heat: heat.is_some(),
+            gpu,
+            t0_done: Cell::new(false),
+            budget: Cell::new(0),
+            monitor: Default::default(),
+            published: Cell::new(std::time::Instant::now()),
+            h,
+            pf_k,
+            predictor: predict::Predictor::new(routers, ne, h),
+            ready,
+            done,
+            _evp: evp,
+            cache: RefCell::new(cache),
+            heat_path,
+        })
+    }
+
+    pub fn prepared(&self) -> bool {
+        self.t0_done.get()
+    }
+
+    /// Loads T0 (once): Q4_EXPERT_GPU_RATIO of every layer's experts, else as many as the GPU memory budget leaves:
+    /// min(the device's memory, the OS budget: budget::query) - the allocations so far - `reserve` (buffers the
+    /// engine allocates later: prompt state, prefix checkpoints) - Q4_GPU_MARGIN_GB (0.2). On a Windows 11 Arc B390 laptop (16.5 GiB GPU-visible) every
+    /// allocation counts against the device's 17.68 GB (its DXGI budget is 18.5 GB): a run peaking at 17.66 GB
+    /// worked, one over 17.68 GB failed at a launch (0x70000003).
+    /// `mtp`: the MTP layer runs (its experts get a T0 share too).
+    pub fn prepare(&self, reserve: u64, mtp: bool) -> Result<()> {
+        if self.prepared() {
+            return Ok(());
+        }
+        let ne = self.ne;
+        let nl = if mtp { self.nl } else { self.nt };
+        let os = budget::query();
+        let budget = os.map_or(self.gpu.info.global_mem, |b| b.0.min(self.gpu.info.global_mem));
+        let margin = (std::env::var("Q4_GPU_MARGIN_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.2) * 1e9) as u64;
+        let used = self.gpu.allocated();
+        if used + reserve + margin > budget {
+            // it would fail later, at some launch: say so now (the KV cache grows with --max-ctx and --slots)
+            bail!(
+                "GPU memory: {:.2} GB allocated + {:.2} GB reserved + {:.2} GB margin exceed the budget of {:.2} GB even without T0; lower --max-ctx or --slots, or Q4_EXPERT_CACHE_GB",
+                used as f64 / 1e9, reserve as f64 / 1e9, margin as f64 / 1e9, budget as f64 / 1e9
+            );
+        }
+        let mut free = budget.saturating_sub(used + reserve + margin);
+        // T0 is physical memory too (the iGPU's memory is the system's): what is free now, less 2 GB for the rest
+        // (matters with the KV cache in CPU memory, whose stores are already committed)
+        if let Some(a) = crate::kvcpu::avail_phys() {
+            free = free.min(a.saturating_sub(2 << 30));
+        }
+        let fit = (free / (nl * self.rec) as u64) as usize;
+        let n0 = match std::env::var("Q4_EXPERT_GPU_RATIO").ok().and_then(|v| v.parse::<f64>().ok()) {
+            Some(r) => (ne as f64 * r).floor() as usize,
+            None => fit,
+        }
+        .min(ne);
+        let s = std::time::Instant::now();
+        let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if l < nl { n0 } else { 0 }].to_vec()).collect();
+        self.cache.borrow_mut().load_t0(self.gpu, &ids)?;
+        self.publish();
+        self.cold.set(ne - n0);
+        self.t0_done.set(true);
+        self.budget.set(budget);
+        eprintln!(
+            "offload: T0 {n0}/{ne} experts per layer by {} ({:.2} GB, read in {:.1} s); GPU memory budget {:.2} GB, {:.2} GB allocated before, {:.2} GB reserved{}",
+            if self.heat { "heat" } else { "id" },
+            self.cache.borrow().t0_bytes() as f64 / 1e9,
+            s.elapsed().as_secs_f64(),
+            budget as f64 / 1e9,
+            used as f64 / 1e9,
+            (reserve + margin) as f64 / 1e9,
+            if n0 > fit { " (Q4_EXPERT_GPU_RATIO over the budget: may fail with out of device memory)" } else { "" }
+        );
+        Ok(())
+    }
+
+    /// Layers per group of the layer-grouped prefill: every chunk runs through a group before the next
+    /// group starts, so T1 holds the group's cold experts across the chunks (read once per prompt, not per chunk);
+    /// one layer of slots is left for the next layer's prefetch. Q4_PF_GROUP overrides.
+    pub fn prefill_group(&self) -> usize {
+        let auto = (self.nslots / self.cold.get().max(1)).saturating_sub(1).max(1);
+        std::env::var("Q4_PF_GROUP").ok().and_then(|v| v.parse().ok()).unwrap_or(auto).clamp(1, self.nt)
+    }
+
+    /// Starts reading every cold expert of layer `l1` (a chunk uses nearly all of them) into slots layer `l` may
+    /// take, while the GPU runs layer l.
+    pub fn prefetch_layer(&self, l1: usize, l: usize) {
+        if l1 < self.nl {
+            let all: Vec<usize> = (0..self.ne).collect();
+            self.cache.borrow_mut().prefetch(l1, &all, l);
+        }
+    }
+
+    /// The layer's table (ulong[256]) for the `_t` kernels.
+    pub fn table(&self, l: usize) -> *const std::ffi::c_void {
+        self.cache.borrow().table(l)
+    }
+
+    /// Makes layer `l`'s experts `ids` resident and their table entries current, waiting for their reads. Layer 0
+    /// starts a new step (a token or a chunk).
+    pub fn ensure_all(&self, l: usize, ids: impl IntoIterator<Item = u32>) -> Result<()> {
+        let mut wait = vec![];
+        {
+            let mut c = self.cache.borrow_mut();
+            if l == 0 {
+                c.next_step();
+            }
+            c.resolve(l, ids, &mut wait)?;
+        }
+        if !wait.is_empty() {
+            let t = std::time::Instant::now();
+            for r in &wait {
+                r.wait(READ_TIMEOUT).map_err(|e| anyhow::anyhow!("offload: layer {l}: {e}"))?;
+            }
+            self.cache.borrow_mut().stats.stall_s += t.elapsed().as_secs_f64();
+        }
+        // the table entries before the GPU's release
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if self.published.get().elapsed().as_secs_f64() >= PUBLISH_S {
+            self.publish();
+        }
+        Ok(())
+    }
+
+    /// The handle a monitor reads [`Snapshot`]s from.
+    pub fn monitor(&self) -> std::sync::Arc<std::sync::Mutex<Snapshot>> {
+        self.monitor.clone()
+    }
+
+    /// Publishes the current counters and residency.
+    pub fn publish(&self) {
+        let c = self.cache.borrow();
+        let s = Snapshot {
+            layers: self.nl,
+            experts: self.ne,
+            stats: c.stats,
+            layer_stats: c.layer_stats.clone(),
+            counts: c.counts.clone(),
+            tiers: c.tiers(),
+            t0_per_layer: self.ne - self.cold.get(),
+            t0_bytes: c.t0_bytes() as u64,
+            t1_slots: self.nslots,
+            t1_used: c.t1_used(),
+            t1_bytes: c.t1_bytes() as u64,
+            budget: self.budget.get(),
+            allocated: self.gpu.allocated(),
+            heat_ranked: self.heat,
+        };
+        drop(c);
+        *self.monitor.lock().unwrap() = s;
+        self.published.set(std::time::Instant::now());
+    }
+
+    /// Serves the replayed decode step: per layer, wait for the router, then [`Offload::serve_layer`].
+    pub fn serve_decode(&self, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize) -> Result<()> {
+        self.serve_layers(0..self.nt, ids, mixed, k)
+    }
+
+    /// The decode handoffs of `layers` (the MTP step: the MTP layer alone).
+    pub fn serve_layers(&self, layers: std::ops::Range<usize>, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize) -> Result<()> {
+        for l in layers {
+            self.wait_ready(l)?;
+            self.serve_layer(l, ids, mixed, k, &self.done[l])?;
+        }
+        Ok(())
+    }
+
+    fn wait_ready(&self, l: usize) -> Result<()> {
+        let t = std::time::Instant::now();
+        while !self.ready[l].is_signalled() {
+            if t.elapsed() >= READ_TIMEOUT {
+                bail!("offload: layer {l} router never signalled (GPU hang or device lost)");
+            }
+            std::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// The handoffs of a replayed verify / batch list of `m` rows (row t's `k` ids at `ids + t * stride`), every
+    /// backbone layer in order.
+    pub fn serve_rows(&self, ids: *const u8, stride: usize, m: usize, k: usize) -> Result<()> {
+        for l in 0..self.nt {
+            self.wait_ready(l)?;
+            self.serve_rows_layer(l, ids, stride, m, k, &self.done[l])?;
+        }
+        Ok(())
+    }
+
+    /// One verify / batch handoff after layer `l`'s routing: every row's experts resident, then `done`.
+    pub fn serve_rows_layer(&self, l: usize, ids: *const u8, stride: usize, m: usize, k: usize, done: &ze::Event<'_>) -> Result<()> {
+        let sel: Vec<u32> = (0..m).flat_map(|t| (0..k).map(move |j| unsafe { *(ids.add(t * stride) as *const u32).add(j) })).collect();
+        let r = self.ensure_all(l, sel);
+        done.host_signal()?;
+        r
+    }
+
+    /// One decode handoff after layer `l`'s router (its ids are in `ids`): make the `k` experts resident, signal
+    /// `done`, then prefetch layer l + 1's predicted experts from this layer's MoE input `mixed` (bf16 [h]). Also
+    /// called by the CPU split's host loop (the handoff is one of its points then).
+    pub fn serve_layer(&self, l: usize, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize, done: &ze::Event<'_>) -> Result<()> {
+        let k = k.min(16);
+        let sel: [u32; 16] = std::array::from_fn(|i| if i < k { unsafe { *(ids.ptr as *const u32).add(i) } } else { 0 });
+        let predict = self.pf_k > 0 && l + 1 < self.nl && self.predictor.has(l + 1);
+        // copied before the release: the GPU overwrites it in the next layer
+        let x: Vec<u16> = if predict { unsafe { std::slice::from_raw_parts(mixed.ptr as *const u16, self.h) }.to_vec() } else { vec![] };
+        let r = self.ensure_all(l, sel[..k].iter().copied());
+        // release the GPU even on an error (the step then fails after the fence)
+        done.host_signal()?;
+        r?;
+        if predict {
+            let cand = self.predictor.top(l + 1, &x, self.pf_k);
+            self.cache.borrow_mut().prefetch(l + 1, &cand, l);
+        }
+        Ok(())
+    }
+
+    /// Resets the handoff events after the step's fence.
+    pub fn reset_events(&self) -> Result<()> {
+        for e in self.ready.iter().chain(self.done.iter()) {
+            e.host_reset()?;
+        }
+        Ok(())
+    }
+
+    /// Adds this run's expert use counts to the heat file `path` (default: the one T0 was ranked by).
+    pub fn save_heat(&self, path: Option<&std::path::Path>) -> Result<()> {
+        let c = self.cache.borrow();
+        store::add_heat(path.unwrap_or(&self.heat_path), c.nl, c.ne, &c.counts)
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.cache.borrow().stats
+    }
+}

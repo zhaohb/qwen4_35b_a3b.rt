@@ -6,7 +6,9 @@
 #include "q4common.h"
 
 #define SG 16
+#ifndef GQ
 #define GQ 128
+#endif
 
 #define M3_DECL(P) float8 P##0 = 0, P##1 = 0, P##2 = 0, P##3 = 0, P##4 = 0, P##5 = 0, P##6 = 0, P##7 = 0;
 #define M3_DP(P, i, A, B) P##i = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(i, A)), B, P##i);
@@ -166,3 +168,69 @@ __kernel void moe_down_dpas_bf(__global const ushort *W, __global const uchar *S
   }
   DN_OUT(0) DN_OUT(1) DN_OUT(2) DN_OUT(3) DN_OUT(4) DN_OUT(5) DN_OUT(6) DN_OUT(7)
 }
+
+#ifdef ETAB
+// MoE offload: moe_gu_dpas_i4 / moe_down_dpas_i4 with the experts addressed through the layer's
+// expert table E[256] (record layout as in qwen4moe.cl). Only the addresses differ; built only with -DETAB.
+inline __global const uchar *erec(__global const uint *W, uint e) { return (__global const uchar *)(((__global const ulong *)W)[e]); }
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_gu_dpas_i4_t(__global const uint *W, __global const half *S, __global const uint4 *tiles,
+                               __global const uint *ntiles, __global const ushort *Xs, __global float *out, uint I, uint K) {
+  const uint rgs = 2 * I / 64;
+  const uint ti = get_group_id(0) / rgs, rg = get_group_id(0) % rgs;
+  if (ti >= *ntiles) return;
+  const uint4 tl = tiles[ti];
+  const uint lane = get_sub_group_local_id();
+  const uint r = rg * 64 + get_sub_group_id() * 16 + lane;
+  __global const uchar *rec = erec(W, tl.x);
+  const uint kw = K / 8;
+  __global const uint *wrow = (__global const uint *)rec + (ulong)r * kw;
+  __global const half *srow = (__global const half *)(rec + (ulong)I * K) + (ulong)r * (K / GQ);
+  M3_DECL(c)
+  M3_DECL(q)
+  for (uint u = 0; u < K / 32; u++) {
+    A_READ(Xs, K, u)
+    int8 b0, b1;
+    i4_unit_b(vload4(0, wrow + 4 * u), &b0, &b1);
+    M3_ALL(q, a0, b0)
+    M3_ALL(q, a1, b1)
+    if ((u + 1) * 32 % GQ == 0) {
+      const float s = vload_half(u * 32 / GQ, srow);
+      M3_SCALE_ALL(c, q, s)
+    }
+  }
+  F_OUT(0) F_OUT(1) F_OUT(2) F_OUT(3) F_OUT(4) F_OUT(5) F_OUT(6) F_OUT(7)
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_down_dpas_i4_t(__global const uint *W, __global const half *S, __global const uint4 *tiles,
+                                 __global const uint *ntiles, __global const uint *elist, __global const ushort *hs,
+                                 __global const ushort *wts, __global ushort *y, uint H, uint I) {
+  const uint rgs = H / 64;
+  const uint ti = get_group_id(0) / rgs, rg = get_group_id(0) % rgs;
+  if (ti >= *ntiles) return;
+  const uint4 tl = tiles[ti];
+  const uint lane = get_sub_group_local_id();
+  const uint r = rg * 64 + get_sub_group_id() * 16 + lane;
+  __global const uchar *rec = erec(W, tl.x);
+  const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
+  const uint kw = I / 8;
+  __global const uint *wrow = (__global const uint *)(rec + dn_off) + (ulong)r * kw;
+  __global const half *srow = (__global const half *)(rec + dn_off + (ulong)H * I / 2) + (ulong)r * (I / GQ);
+  M3_DECL(c)
+  M3_DECL(q)
+  for (uint u = 0; u < I / 32; u++) {
+    A_READ(hs, I, u)
+    int8 b0, b1;
+    i4_unit_b(vload4(0, wrow + 4 * u), &b0, &b1);
+    M3_ALL(q, a0, b0)
+    M3_ALL(q, a1, b1)
+    if ((u + 1) * 32 % GQ == 0) {
+      const float s = vload_half(u * 32 / GQ, srow);
+      M3_SCALE_ALL(c, q, s)
+    }
+  }
+  DN_OUT(0) DN_OUT(1) DN_OUT(2) DN_OUT(3) DN_OUT(4) DN_OUT(5) DN_OUT(6) DN_OUT(7)
+}
+#endif

@@ -240,12 +240,12 @@ __kernel void idx_prep(__global const ushort *qk, __global const ushort *qnw, __
     iq[h * D + d] = to_bf(d < rot ? rope1(xs, d, rot, cs, sn) : xs[d]);
     return;
   }
-  ikraw[(ulong)pos * D + d] = qk[nh * D + d];
+  ikraw[(ulong)IKR(pos) * D + d] = qk[nh * D + d];
   if (pos % ratio != ratio - 1) return;
   // Block complete: the raw keys of this block are visible to this work-group after the barrier.
   barrier(CLK_GLOBAL_MEM_FENCE);
   float m = 0.0f;
-  for (uint t = 0; t < ratio; t++) m += bf(ikraw[(ulong)(pos + 1 - ratio + t) * D + d]);
+  for (uint t = 0; t < ratio; t++) m += bf(ikraw[(ulong)IKR(pos + 1 - ratio + t) * D + d]);
   const float mean = rbf(m / (float)ratio);
   const float ss = work_group_reduce_add(mean * mean);
   xs[d] = rbf(mean * rsqrt(ss / (float)D + eps) * (1.0f + bf(knw[d])));

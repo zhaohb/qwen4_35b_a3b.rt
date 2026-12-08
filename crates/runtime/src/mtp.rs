@@ -42,9 +42,28 @@ impl<'g> Engine<'g> {
         self.conv_state.push(None);
         self.rec_state.push(None);
         let ns = self.nseq;
-        self.kcache.push(Some(gpu.alloc(MemKind::Device, ns * max_ctx * nkv * kv_row_bytes(hd), 256)?));
-        self.vcache.push(Some(gpu.alloc(MemKind::Device, ns * max_ctx * nkv * kv_row_bytes(hd), 256)?));
-        self.ikraw.push(Some(gpu.alloc(MemKind::Device, ns * max_ctx * 128 * 2, 256)?));
+        match kv_cpu_mode() {
+            KvMode::Gpu => {
+                self.kcache.push(Some(gpu.alloc(MemKind::Device, ns * max_ctx * nkv * kv_row_bytes(hd), 256)?));
+                self.vcache.push(Some(gpu.alloc(MemKind::Device, ns * max_ctx * nkv * kv_row_bytes(hd), 256)?));
+            }
+            mode => {
+                // the MTP layer's KV in a host store too (index nl)
+                let kv = self.kv.as_ref().unwrap();
+                kv.add_layer(self.m.layers.len())?;
+                kv.ensure_pers(gpu, 1)?;
+                let kind = if mode == KvMode::CpuCheck { MemKind::Shared } else { MemKind::Device };
+                let n = if mode == KvMode::CpuCheck { ns * max_ctx * nkv * kv_row_bytes(hd) } else { 0 };
+                if n > 0 {
+                    self.kcache.push(Some(gpu.alloc(kind, n, 256)?));
+                    self.vcache.push(Some(gpu.alloc(kind, n, 256)?));
+                } else {
+                    self.kcache.push(None);
+                    self.vcache.push(None);
+                }
+            }
+        }
+        self.ikraw.push(Some(ikraw_alloc(gpu, ns, max_ctx)?));
         self.ikc.push(Some(gpu.alloc(MemKind::Device, ns * (max_ctx / 4 + 1) * 128 * 2, 256)?));
         for (name, bytes) in [("draft_ps", 65536 * 4), ("mtp_e", h * 2), ("mtp_en", h * 2), ("mtp_E", h * 2), ("mtp_Rn", hc * h * 2), ("mtp_Y", hc * h * 2), ("mtp_R", hc * h * 2)] {
             self.bufs.insert(name, gpu.alloc(MemKind::Shared, bytes, 256)?);
@@ -259,6 +278,8 @@ impl<'g> Engine<'g> {
     /// One MTP step at position `pos` for `token` (the token at pos, i.e. the target's output for pos - 1), from
     /// the streams saved by mtp_save_hidden; returns the draft for pos + 1. Writes the MTP layer's KV at pos.
     pub fn mtp_step(&mut self, token: u32, pos: u32) -> Result<u32> {
+        // (the draft chain can run past the context)
+        anyhow::ensure!((pos as usize) < self.max_ctx, "MTP step at position {pos}: context full");
         self.ensure_grid(pos as usize);
         let c = self.m.cfg.clone();
         {
@@ -274,6 +295,11 @@ impl<'g> Engine<'g> {
         let (csb, snb) = self.cos_sin(blk);
         self.bufs.get_mut("csb").unwrap().as_slice_mut::<u16>()[..csb.len()].copy_from_slice(&csb);
         self.bufs.get_mut("snb").unwrap().as_slice_mut::<u16>()[..snb.len()].copy_from_slice(&snb);
+        // the embedding in process memory: the token's row staged (the next target step stages its own)
+        if let Some(row) = self.emb_row(token) {
+            unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), self.bufs["emb_stage"].ptr as *mut u8, row.len()) };
+        }
+        self.offload_prepare(false)?;
         // the MTP list runs without the CPU split (its split points belong to the decode list)
         let split = self.split.take();
         let r = (|| -> Result<()> {
@@ -299,8 +325,13 @@ impl<'g> Engine<'g> {
             }
             self.draft_dv_last.set(self.mtp.as_ref().unwrap().reg_dv);
             self.gpu.submit(self.mtp.as_ref().unwrap().reg.as_ref().unwrap(), &self.fence)?;
+            // the MTP layer's handoffs (CPU KV, experts)
+            let nt = self.m.layers.len();
+            let _ = &c;
+            self.serve_handoffs(Rows::Decode, nt..nt + 1)?;
             self.fence.wait().map_err(|e| anyhow::anyhow!("{e} (MTP step, slot {}, pos {})", self.seq, self.pos))?;
             self.fence.reset()?;
+            self.reset_handoff_events()?;
             Ok(())
         })();
         self.split = split;
@@ -317,7 +348,12 @@ impl<'g> Engine<'g> {
         let l = self.m.layers.len();
         let p = "mtp.layers.0";
         // fusion
-        self.mlaunch("mtp_embed", &[self.wp("model.language_model.embed_tokens.weight")?, self.p("mtp_e"), Arg::U32(h), self.p("ctl")], h.div_ceil(256), 256)?;
+        if self.emb_cpu.is_some() {
+            // the row staged by mtp_step (emb_ctl: token 0)
+            self.mlaunch("mtp_embed", &[self.p("emb_stage"), self.p("mtp_e"), Arg::U32(h), self.p("emb_ctl")], h.div_ceil(256), 256)?;
+        } else {
+            self.mlaunch("mtp_embed", &[self.wp("model.language_model.embed_tokens.weight")?, self.p("mtp_e"), Arg::U32(h), self.p("ctl")], h.div_ceil(256), 256)?;
+        }
         self.rmsnorm(self.p("mtp_e"), self.wp("mtp.pre_fc_norm_embedding.weight")?, self.p("mtp_en"), 1, h, false)?;
         self.gemv(self.wp("mtp.fc_embedding.weight")?, self.p("mtp_en"), self.p("mtp_E"), h, h)?;
         self.rmsnorm(self.p("mtp_R"), self.wp("mtp.pre_fc_norm_hidden.weight")?, self.p("mtp_Rn"), 1, hc * h, false)?;

@@ -775,7 +775,7 @@ __kernel void idx_prep_m(__global const ushort *qkb, uint ldqk, uint oqk, __glob
     iq[(ulong)tt * ldiq + h * D + d] = to_bf(d < rot ? rope1(xs, d, rot, cs, sn) : xs[d]);
     return;
   }
-  ikraw[(ulong)ctl[tt].pos * D + d] = qk[nh * D + d];
+  ikraw[(ulong)IKR(ctl[tt].pos) * D + d] = qk[nh * D + d];
 }
 
 // idx_prep, second half per token: when pos closes a block, its compressed key (mean of the block's raw keys,
@@ -792,7 +792,7 @@ __kernel void idx_compress_m(__global const ushort *ikraw, __global ushort *ikc,
   const uint D = 128;
   __local float xs[128];
   float m = 0.0f;
-  for (uint t = 0; t < ratio; t++) m += bf(ikraw[(ulong)(pos + 1 - ratio + t) * D + d]);
+  for (uint t = 0; t < ratio; t++) m += bf(ikraw[(ulong)IKR(pos + 1 - ratio + t) * D + d]);
   const float mean = rbf(m / (float)ratio);
   const float ss = work_group_reduce_add(mean * mean);
   xs[d] = rbf(mean * rsqrt(ss / (float)D + eps) * (1.0f + bf(knw[d])));

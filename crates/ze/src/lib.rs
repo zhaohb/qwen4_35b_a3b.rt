@@ -23,6 +23,10 @@ impl fmt::Display for Error {
         if !self.detail.is_empty() {
             write!(f, " ({})", self.detail)?;
         }
+        if self.code == ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY as _ || self.code == ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY as _ {
+            // on Windows an over-budget allocation fails here, at the first launch or copy that uses it
+            write!(f, ": out of GPU memory (the allocations exceed the device's budget)")?;
+        }
         Ok(())
     }
 }
@@ -70,6 +74,9 @@ pub struct Gpu {
     pub queue: ze_command_queue_handle_t,
     pub compute_ordinal: u32,
     pub info: DeviceInfo,
+    /// Bytes of the live USM allocations made through this handle (the engine's GPU-visible memory).
+    allocated: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
 }
 
 unsafe impl Send for Gpu {}
@@ -80,7 +87,7 @@ impl Gpu {
         let mut desc = ze_init_driver_type_desc_t {
             stype: ZE_STRUCTURE_TYPE_INIT_DRIVER_TYPE_DESC,
             pNext: ptr::null(),
-            flags: ZE_INIT_DRIVER_TYPE_FLAG_GPU,
+            flags: ZE_INIT_DRIVER_TYPE_FLAG_GPU as _,
         };
         let mut n: u32 = 0;
         ze!(zeInitDrivers(&mut n, ptr::null_mut(), &mut desc))?;
@@ -133,7 +140,7 @@ impl Gpu {
         ze!(zeDeviceGetCommandQueueGroupProperties(device, &mut ng, groups.as_mut_ptr()))?;
         let compute_ordinal = groups
             .iter()
-            .position(|g| g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE != 0)
+            .position(|g| g.flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE as u32 != 0)
             .ok_or(Error { call: "queue groups", code: 0, detail: "no compute group".into() })?
             as u32;
 
@@ -154,6 +161,8 @@ impl Gpu {
             context,
             queue,
             compute_ordinal,
+            allocated: Default::default(),
+            peak: Default::default(),
             info: DeviceInfo {
                 name,
                 device_id: props.deviceId,
@@ -172,7 +181,7 @@ impl Gpu {
         let relaxed = ze_relaxed_allocation_limits_exp_desc_t {
             stype: ZE_STRUCTURE_TYPE_RELAXED_ALLOCATION_LIMITS_EXP_DESC,
             pNext: ptr::null(),
-            flags: ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE,
+            flags: ZE_RELAXED_ALLOCATION_LIMITS_EXP_FLAG_MAX_SIZE as _,
         };
         let big = size as u64 > 4 * (1u64 << 30) - 1;
         let pnext: *const c_void = if big { &relaxed as *const _ as *const c_void } else { ptr::null() };
@@ -199,7 +208,19 @@ impl Gpu {
             e.detail = format!("{kind:?} {size} bytes");
             e
         })?;
+        let now = self.allocated.fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed) + size as u64;
+        self.peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
         Ok(Buf { gpu: self, ptr: p, size, kind })
+    }
+
+    /// Bytes of the live USM allocations made through this handle.
+    pub fn allocated(&self) -> u64 {
+        self.allocated.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The largest [`Gpu::allocated`] so far.
+    pub fn peak_allocated(&self) -> u64 {
+        self.peak.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn module(&self, binary: &[u8], name: &str) -> Result<Module<'_>> {
@@ -227,7 +248,7 @@ impl Gpu {
         let desc = ze_command_list_desc_t {
             stype: ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC,
             commandQueueGroupOrdinal: self.compute_ordinal,
-            flags: if in_order { ZE_COMMAND_LIST_FLAG_IN_ORDER } else { 0 },
+            flags: if in_order { ZE_COMMAND_LIST_FLAG_IN_ORDER as _ } else { 0 },
             ..Default::default()
         };
         let mut h = ptr::null_mut();
@@ -240,7 +261,7 @@ impl Gpu {
             stype: ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC,
             ordinal: self.compute_ordinal,
             index: 0,
-            flags: ZE_COMMAND_QUEUE_FLAG_IN_ORDER,
+            flags: ZE_COMMAND_QUEUE_FLAG_IN_ORDER as _,
             mode: ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS,
             priority: ZE_COMMAND_QUEUE_PRIORITY_NORMAL,
             ..Default::default()
@@ -266,7 +287,7 @@ impl Gpu {
     /// Event pool whose events are host-visible and carry kernel timestamps.
     pub fn event_pool(&self, count: u32, timestamps: bool) -> Result<EventPool<'_>> {
         let flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE | if timestamps { ZE_EVENT_POOL_FLAG_KERNEL_TIMESTAMP } else { 0 };
-        let desc = ze_event_pool_desc_t { stype: ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, flags, count, ..Default::default() };
+        let desc = ze_event_pool_desc_t { stype: ZE_STRUCTURE_TYPE_EVENT_POOL_DESC, flags: flags as _, count, ..Default::default() };
         let mut dev = self.device;
         let mut h = ptr::null_mut();
         ze!(zeEventPoolCreate(self.context, &desc, 1, &mut dev, &mut h))?;
@@ -319,6 +340,7 @@ impl Buf<'_> {
 
 impl Drop for Buf<'_> {
     fn drop(&mut self) {
+        self.gpu.allocated.fetch_sub(self.size as u64, std::sync::atomic::Ordering::Relaxed);
         unsafe { zeMemFree(self.gpu.context, self.ptr) };
     }
 }
@@ -374,6 +396,14 @@ impl Kernel<'_> {
         ze!(zeKernelSetGroupSize(self.handle, x, y, z))
     }
 
+    /// Lets the kernel reach host / device / shared USM through pointers it loads (not passed as arguments), so the
+    /// driver keeps those allocations resident for it (needed on Windows: an indirectly read host allocation over
+    /// 4 GiB faulted without it).
+    pub fn set_indirect_access(&self) -> Result<()> {
+        let f = ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST as u32 | ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE as u32 | ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED as u32;
+        ze!(zeKernelSetIndirectAccess(self.handle, f as _))
+    }
+
     pub fn set_args(&self, args: &[Arg]) -> Result<()> {
         for (i, a) in args.iter().enumerate() {
             let i = i as u32;
@@ -413,8 +443,8 @@ impl<'g> EventPool<'g> {
         let desc = ze_event_desc_t {
             stype: ZE_STRUCTURE_TYPE_EVENT_DESC,
             index,
-            signal: ZE_EVENT_SCOPE_FLAG_HOST,
-            wait: ZE_EVENT_SCOPE_FLAG_HOST,
+            signal: ZE_EVENT_SCOPE_FLAG_HOST as _,
+            wait: ZE_EVENT_SCOPE_FLAG_HOST as _,
             ..Default::default()
         };
         let mut h = ptr::null_mut();

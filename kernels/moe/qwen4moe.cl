@@ -6,7 +6,9 @@
 #include "q4common.h"
 
 #define SG 16
-#define GQ 128  // GPTQ group (checked at load)
+#ifndef GQ
+#define GQ 128  // GPTQ group (checked at load); the offload kernels below also build with GQ=32
+#endif
 
 inline float4 bf4(__global const ushort *p) {
   const ushort4 v = vload4(0, p);
@@ -549,3 +551,298 @@ __kernel void moe_act_f32(__global const float *gu, __global ushort *hs, uint I,
   const uint p = gi / I, r = gi % I;
   hs[(ulong)p * I + r] = to_bf(rbf(silu_f(rbf(gu[(ulong)p * 2 * I + r]))) * rbf(gu[(ulong)p * 2 * I + I + r]));
 }
+
+#ifdef ETAB
+// MoE offload: the same int4 kernels with the experts addressed through the layer's expert table
+// E[256] (the address of each expert's record: gate||up words [2I][K/8] at 0, their fp16 scales [2I][K/GQ] at I*K
+// bytes, down words [H][I/8] at I*K + 4*I*K/GQ, down scales [H][I/GQ] after them). Only the addresses and the scale
+// index (per word: k / GQ, the same as the originals' for GQ = 128) differ from moe_gate_up_act_i4 / moe_down_h_i4:
+// the loops, the FMA order and the reductions are the same. Built only in the offload modules (-DETAB, GQ 128 or 32).
+inline __global const uchar *erec(__global const uint *W, uint e) { return (__global const uchar *)(((__global const ulong *)W)[e]); }
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_gate_up_act_i4_t(__global const uint *W, __global const half *S, __global const uint *ids,
+                                   __global const ushort *x, __global ushort *hh, uint I, uint K, uint k, uint IR) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint e = sgid / IR, r = sgid % IR;
+  if (e >= k) return;
+  __global const uchar *rec = erec(W, ids[e]);
+  const uint kw = K / 8, lane = get_sub_group_local_id();
+  __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
+  __global const half *s0 = (__global const half *)(rec + (ulong)I * K);
+  __global const half *sg_ = s0 + (ulong)r * (K / GQ), *su_ = s0 + (ulong)(I + r) * (K / GQ);
+  float ag = 0.0f, au = 0.0f;
+  for (uint u = 0; u < kw; u += 128) {
+    const uint8 wg = intel_sub_group_block_read8(rg + u);
+    const uint8 wu = intel_sub_group_block_read8(ru + u);
+#define STEP(J, G, U)                                                     \
+  {                                                                       \
+    __global const ushort *xk = x + 8 * (u + 16 * (J) + lane);            \
+    const uint gi = (u + 16 * (J) + lane) * 8 / GQ;                                   \
+    ag = fma(i4dot8(G, xk), vload_half(gi, sg_), ag);                     \
+    au = fma(i4dot8(U, xk), vload_half(gi, su_), au);                     \
+  }
+    STEP(0, wg.s0, wu.s0) STEP(1, wg.s1, wu.s1) STEP(2, wg.s2, wu.s2) STEP(3, wg.s3, wu.s3)
+    STEP(4, wg.s4, wu.s4) STEP(5, wg.s5, wu.s5) STEP(6, wg.s6, wu.s6) STEP(7, wg.s7, wu.s7)
+#undef STEP
+  }
+  ag = sub_group_reduce_add(ag);
+  au = sub_group_reduce_add(au);
+  if (lane == 0) hh[e * I + r] = to_bf(rbf(silu_f(rbf(ag))) * rbf(au));
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_down_h_i4_t(__global const uint *W, __global const half *S, __global const uint *ids,
+                              __global const ushort *hh, __global const ushort *wts, __global ushort *y, uint H, uint I,
+                              uint k, uint rps, uint HR) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint per = HR / rps;
+  const uint e = sgid / per, r0 = (sgid % per) * rps;
+  if (e >= k) return;
+  const uint lane = get_sub_group_local_id();
+  __global const ushort *he = hh + e * I;
+  float4 hv[8];
+  for (int j = 0; j < 4; j++) {
+    hv[2 * j] = bf4(he + 8 * (16 * j + lane));
+    hv[2 * j + 1] = bf4(he + 8 * (16 * j + lane) + 4);
+  }
+  const float we = bf(wts[e]);
+  __global const uchar *rec = erec(W, ids[e]);
+  const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
+  __global const uint *d0 = (__global const uint *)(rec + dn_off);
+  __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+  for (uint rr = 0; rr < rps; rr++) {
+    const ulong row = r0 + rr;
+    const uint4 w = intel_sub_group_block_read4(d0 + row * (I / 8));
+    __global const half *srow = ds0 + row * (I / GQ);
+    float acc = 0.0f;
+#define STEP(J, WJ)                                                        \
+  {                                                                        \
+    float4 lo, hi;                                                         \
+    i4x8(WJ, &lo, &hi);                                                    \
+    acc = fma(dot(lo, hv[2 * (J)]) + dot(hi, hv[2 * (J) + 1]), vload_half((16 * (J) + lane) * 8 / GQ, srow), acc); \
+  }
+    STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3)
+#undef STEP
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) y[e * H + r0 + rr] = to_bf(rbf(acc) * we);
+  }
+}
+#endif
+
+#ifdef ETAB
+// Verify / batch rows (<= 8) through the expert table: moe_{gate_up,down}_g{4,8}_i4 with the record address from the
+// table and the scale index per word, as the decode _t kernels (bitwise equal to them, as the originals to decode).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_gate_up_g4_i4_t(__global const uint *W, __global const half *S, __global const uint *eoff,
+                                 __global const uint *elist, uint k, __global const ushort *x, uint ldx, __global ushort *hh,
+                                 uint I, uint K, uint ne) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint a = sgid / I, r = sgid % I;
+  if (a >= eoff[ne + 1]) return;
+  const uint e = eoff[ne + 2 + a];
+  const uint c0 = eoff[e], np = eoff[e + 1] - c0;
+  __global const uchar *rec = erec(W, e);
+  const uint kw = K / 8, lane = get_sub_group_local_id();
+  __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
+  __global const half *s0_ = (__global const half *)(rec + (ulong)I * K);
+  __global const half *sg_ = s0_ + (ulong)r * (K / GQ), *su_ = s0_ + (ulong)(I + r) * (K / GQ);
+  __global const ushort *x0 = x + (ulong)(elist[c0 + min(np - 1, 0u)] / k) * ldx;
+  __global const ushort *x1 = x + (ulong)(elist[c0 + min(np - 1, 1u)] / k) * ldx;
+  __global const ushort *x2 = x + (ulong)(elist[c0 + min(np - 1, 2u)] / k) * ldx;
+  __global const ushort *x3 = x + (ulong)(elist[c0 + min(np - 1, 3u)] / k) * ldx;
+  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+  for (uint u = 0; u < kw; u += 128) {
+    const uint8 wg = intel_sub_group_block_read8(rg + u);
+    const uint8 wu = intel_sub_group_block_read8(ru + u);
+#define STEP(J, G, U) \
+  { \
+    const uint gi = (u + 16 * (J) + lane) * 8 / GQ; \
+    const float sgv = vload_half(gi, sg_), suv = vload_half(gi, su_); \
+    float4 glo, ghi, ulo, uhi; \
+    i4x8(G, &glo, &ghi); \
+    i4x8(U, &ulo, &uhi); \
+    if (np > 0) { __global const ushort *xk = x0 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g0 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g0); v0 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v0); } \
+    if (np > 1) { __global const ushort *xk = x1 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g1 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g1); v1 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v1); } \
+    if (np > 2) { __global const ushort *xk = x2 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g2 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g2); v2 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v2); } \
+    if (np > 3) { __global const ushort *xk = x3 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g3 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g3); v3 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v3); } \
+  }
+    STEP(0, wg.s0, wu.s0) STEP(1, wg.s1, wu.s1) STEP(2, wg.s2, wu.s2) STEP(3, wg.s3, wu.s3)
+    STEP(4, wg.s4, wu.s4) STEP(5, wg.s5, wu.s5) STEP(6, wg.s6, wu.s6) STEP(7, wg.s7, wu.s7)
+#undef STEP
+  }
+#define OUT(J, G, V) \
+  { \
+    const float g = sub_group_reduce_add(G), v = sub_group_reduce_add(V); \
+    if (lane == 0) hh[(ulong)elist[c0 + (J)] * I + r] = to_bf(rbf(silu_f(rbf(g))) * rbf(v)); \
+  }
+  if (np > 0) OUT(0, g0, v0)
+  if (np > 1) OUT(1, g1, v1)
+  if (np > 2) OUT(2, g2, v2)
+  if (np > 3) OUT(3, g3, v3)
+#undef OUT
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_down_g4_i4_t(__global const uint *W, __global const half *S, __global const uint *eoff,
+                              __global const uint *elist, __global const ushort *hh, __global const ushort *wts,
+                              __global ushort *y, uint H, uint I, uint rps, uint ne) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint per = H / rps;
+  const uint a = sgid / per, r0 = (sgid % per) * rps;
+  if (a >= eoff[ne + 1]) return;
+  const uint e = eoff[ne + 2 + a];
+  const uint c0 = eoff[e], np = eoff[e + 1] - c0;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *rec = erec(W, e);
+  const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
+  __global const uint *d0 = (__global const uint *)(rec + dn_off);
+  __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+  const uint p0 = elist[c0 + min(np - 1, 0u)];
+  const uint p1 = elist[c0 + min(np - 1, 1u)];
+  const uint p2 = elist[c0 + min(np - 1, 2u)];
+  const uint p3 = elist[c0 + min(np - 1, 3u)];
+  for (uint rr = 0; rr < rps; rr++) {
+    const ulong row = r0 + rr;
+    const uint4 w = intel_sub_group_block_read4(d0 + row * (I / 8));
+    __global const half *srow = ds0 + row * (I / GQ);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#define STEP(J, WJ) \
+  { \
+    float4 lo, hi; \
+    i4x8(WJ, &lo, &hi); \
+    const float sc = vload_half((16 * (J) + lane) * 8 / GQ, srow); \
+    if (np > 0) { __global const ushort *hk = hh + (ulong)p0 * I + 8 * (16 * (J) + lane); a0 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a0); } \
+    if (np > 1) { __global const ushort *hk = hh + (ulong)p1 * I + 8 * (16 * (J) + lane); a1 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a1); } \
+    if (np > 2) { __global const ushort *hk = hh + (ulong)p2 * I + 8 * (16 * (J) + lane); a2 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a2); } \
+    if (np > 3) { __global const ushort *hk = hh + (ulong)p3 * I + 8 * (16 * (J) + lane); a3 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a3); } \
+  }
+    STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3)
+#undef STEP
+    float r;
+    if (np > 0) { r = sub_group_reduce_add(a0); if (lane == 0) y[(ulong)p0 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p0])); }
+    if (np > 1) { r = sub_group_reduce_add(a1); if (lane == 0) y[(ulong)p1 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p1])); }
+    if (np > 2) { r = sub_group_reduce_add(a2); if (lane == 0) y[(ulong)p2 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p2])); }
+    if (np > 3) { r = sub_group_reduce_add(a3); if (lane == 0) y[(ulong)p3 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p3])); }
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_gate_up_g8_i4_t(__global const uint *W, __global const half *S, __global const uint *eoff,
+                                 __global const uint *elist, uint k, __global const ushort *x, uint ldx, __global ushort *hh,
+                                 uint I, uint K, uint ne) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint a = sgid / I, r = sgid % I;
+  if (a >= eoff[ne + 1]) return;
+  const uint e = eoff[ne + 2 + a];
+  const uint c0 = eoff[e], np = eoff[e + 1] - c0;
+  __global const uchar *rec = erec(W, e);
+  const uint kw = K / 8, lane = get_sub_group_local_id();
+  __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
+  __global const half *s0_ = (__global const half *)(rec + (ulong)I * K);
+  __global const half *sg_ = s0_ + (ulong)r * (K / GQ), *su_ = s0_ + (ulong)(I + r) * (K / GQ);
+  __global const ushort *x0 = x + (ulong)(elist[c0 + min(np - 1, 0u)] / k) * ldx;
+  __global const ushort *x1 = x + (ulong)(elist[c0 + min(np - 1, 1u)] / k) * ldx;
+  __global const ushort *x2 = x + (ulong)(elist[c0 + min(np - 1, 2u)] / k) * ldx;
+  __global const ushort *x3 = x + (ulong)(elist[c0 + min(np - 1, 3u)] / k) * ldx;
+  __global const ushort *x4 = x + (ulong)(elist[c0 + min(np - 1, 4u)] / k) * ldx;
+  __global const ushort *x5 = x + (ulong)(elist[c0 + min(np - 1, 5u)] / k) * ldx;
+  __global const ushort *x6 = x + (ulong)(elist[c0 + min(np - 1, 6u)] / k) * ldx;
+  __global const ushort *x7 = x + (ulong)(elist[c0 + min(np - 1, 7u)] / k) * ldx;
+  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f, v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f, v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+  for (uint u = 0; u < kw; u += 128) {
+    const uint8 wg = intel_sub_group_block_read8(rg + u);
+    const uint8 wu = intel_sub_group_block_read8(ru + u);
+#define STEP(J, G, U) \
+  { \
+    const uint gi = (u + 16 * (J) + lane) * 8 / GQ; \
+    const float sgv = vload_half(gi, sg_), suv = vload_half(gi, su_); \
+    float4 glo, ghi, ulo, uhi; \
+    i4x8(G, &glo, &ghi); \
+    i4x8(U, &ulo, &uhi); \
+    if (np > 0) { __global const ushort *xk = x0 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g0 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g0); v0 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v0); } \
+    if (np > 1) { __global const ushort *xk = x1 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g1 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g1); v1 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v1); } \
+    if (np > 2) { __global const ushort *xk = x2 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g2 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g2); v2 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v2); } \
+    if (np > 3) { __global const ushort *xk = x3 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g3 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g3); v3 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v3); } \
+    if (np > 4) { __global const ushort *xk = x4 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g4 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g4); v4 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v4); } \
+    if (np > 5) { __global const ushort *xk = x5 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g5 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g5); v5 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v5); } \
+    if (np > 6) { __global const ushort *xk = x6 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g6 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g6); v6 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v6); } \
+    if (np > 7) { __global const ushort *xk = x7 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g7 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g7); v7 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v7); } \
+  }
+    STEP(0, wg.s0, wu.s0) STEP(1, wg.s1, wu.s1) STEP(2, wg.s2, wu.s2) STEP(3, wg.s3, wu.s3)
+    STEP(4, wg.s4, wu.s4) STEP(5, wg.s5, wu.s5) STEP(6, wg.s6, wu.s6) STEP(7, wg.s7, wu.s7)
+#undef STEP
+  }
+#define OUT(J, G, V) \
+  { \
+    const float g = sub_group_reduce_add(G), v = sub_group_reduce_add(V); \
+    if (lane == 0) hh[(ulong)elist[c0 + (J)] * I + r] = to_bf(rbf(silu_f(rbf(g))) * rbf(v)); \
+  }
+  if (np > 0) OUT(0, g0, v0)
+  if (np > 1) OUT(1, g1, v1)
+  if (np > 2) OUT(2, g2, v2)
+  if (np > 3) OUT(3, g3, v3)
+  if (np > 4) OUT(4, g4, v4)
+  if (np > 5) OUT(5, g5, v5)
+  if (np > 6) OUT(6, g6, v6)
+  if (np > 7) OUT(7, g7, v7)
+#undef OUT
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_down_g8_i4_t(__global const uint *W, __global const half *S, __global const uint *eoff,
+                              __global const uint *elist, __global const ushort *hh, __global const ushort *wts,
+                              __global ushort *y, uint H, uint I, uint rps, uint ne) {
+  const uint sgid = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  const uint per = H / rps;
+  const uint a = sgid / per, r0 = (sgid % per) * rps;
+  if (a >= eoff[ne + 1]) return;
+  const uint e = eoff[ne + 2 + a];
+  const uint c0 = eoff[e], np = eoff[e + 1] - c0;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *rec = erec(W, e);
+  const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
+  __global const uint *d0 = (__global const uint *)(rec + dn_off);
+  __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+  const uint p0 = elist[c0 + min(np - 1, 0u)];
+  const uint p1 = elist[c0 + min(np - 1, 1u)];
+  const uint p2 = elist[c0 + min(np - 1, 2u)];
+  const uint p3 = elist[c0 + min(np - 1, 3u)];
+  const uint p4 = elist[c0 + min(np - 1, 4u)];
+  const uint p5 = elist[c0 + min(np - 1, 5u)];
+  const uint p6 = elist[c0 + min(np - 1, 6u)];
+  const uint p7 = elist[c0 + min(np - 1, 7u)];
+  for (uint rr = 0; rr < rps; rr++) {
+    const ulong row = r0 + rr;
+    const uint4 w = intel_sub_group_block_read4(d0 + row * (I / 8));
+    __global const half *srow = ds0 + row * (I / GQ);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+#define STEP(J, WJ) \
+  { \
+    float4 lo, hi; \
+    i4x8(WJ, &lo, &hi); \
+    const float sc = vload_half((16 * (J) + lane) * 8 / GQ, srow); \
+    if (np > 0) { __global const ushort *hk = hh + (ulong)p0 * I + 8 * (16 * (J) + lane); a0 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a0); } \
+    if (np > 1) { __global const ushort *hk = hh + (ulong)p1 * I + 8 * (16 * (J) + lane); a1 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a1); } \
+    if (np > 2) { __global const ushort *hk = hh + (ulong)p2 * I + 8 * (16 * (J) + lane); a2 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a2); } \
+    if (np > 3) { __global const ushort *hk = hh + (ulong)p3 * I + 8 * (16 * (J) + lane); a3 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a3); } \
+    if (np > 4) { __global const ushort *hk = hh + (ulong)p4 * I + 8 * (16 * (J) + lane); a4 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a4); } \
+    if (np > 5) { __global const ushort *hk = hh + (ulong)p5 * I + 8 * (16 * (J) + lane); a5 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a5); } \
+    if (np > 6) { __global const ushort *hk = hh + (ulong)p6 * I + 8 * (16 * (J) + lane); a6 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a6); } \
+    if (np > 7) { __global const ushort *hk = hh + (ulong)p7 * I + 8 * (16 * (J) + lane); a7 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a7); } \
+  }
+    STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3)
+#undef STEP
+    float r;
+    if (np > 0) { r = sub_group_reduce_add(a0); if (lane == 0) y[(ulong)p0 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p0])); }
+    if (np > 1) { r = sub_group_reduce_add(a1); if (lane == 0) y[(ulong)p1 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p1])); }
+    if (np > 2) { r = sub_group_reduce_add(a2); if (lane == 0) y[(ulong)p2 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p2])); }
+    if (np > 3) { r = sub_group_reduce_add(a3); if (lane == 0) y[(ulong)p3 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p3])); }
+    if (np > 4) { r = sub_group_reduce_add(a4); if (lane == 0) y[(ulong)p4 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p4])); }
+    if (np > 5) { r = sub_group_reduce_add(a5); if (lane == 0) y[(ulong)p5 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p5])); }
+    if (np > 6) { r = sub_group_reduce_add(a6); if (lane == 0) y[(ulong)p6 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p6])); }
+    if (np > 7) { r = sub_group_reduce_add(a7); if (lane == 0) y[(ulong)p7 * H + r0 + rr] = to_bf(rbf(r) * bf(wts[p7])); }
+  }
+}
+
+#endif

@@ -73,11 +73,15 @@ pub fn pin_current(core: usize) {
 }
 
 fn pin_to(core: usize) {
+    #[cfg(unix)]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_SET(core, &mut set);
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
     }
+    // Windows: not pinned yet (CPU Sets on the P / E cores)
+    #[cfg(not(unix))]
+    let _ = core;
 }
 
 #[target_feature(enable = "avx2,fma")]

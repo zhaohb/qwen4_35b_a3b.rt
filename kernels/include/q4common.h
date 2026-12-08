@@ -34,6 +34,14 @@ inline float rbf(float f) { return bf(to_bf(f)); }
 #ifndef KV8
 #define KV8 0
 #endif
+
+// The indexer's raw keys: one row per position, or (IKRAW_RING, the KV cache in CPU memory) a ring of the last
+// IKRAW_RING positions: only the open block's (< ratio) are read again, to compress the block's key.
+#ifdef IKRAW_RING
+#define IKR(p) ((p) % IKRAW_RING)
+#else
+#define IKR(p) (p)
+#endif
 #if KV8
 #define KVP __global uchar *
 #define KVCP __global const uchar *

@@ -17,6 +17,9 @@ pub struct Ckpt<'g> {
     ple: Buf<'g>,
     /// The sequence slot whose KV holds the history (the checkpoint only restores into that slot).
     seq: usize,
+    /// The indexer raw-key ring (KV cache in CPU memory): the open block's rows per attention layer (a ring slot can
+    /// be rewritten by a later run past the checkpoint position).
+    ikr: Vec<Vec<u8>>,
     valid: bool,
     used: u64,
 }
@@ -28,7 +31,7 @@ pub struct Cache<'g> {
     clock: u64,
 }
 
-fn ckpt_slots() -> usize {
+pub(super) fn ckpt_slots() -> usize {
     std::env::var("Q4_CKPT_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(4)
 }
 
@@ -48,11 +51,39 @@ impl<'g> Engine<'g> {
             let gdn = dup(&self.rec_state)?;
             let conv = dup(&self.conv_state)?;
             let ple = gpu.alloc(MemKind::Device, self.ssz(&self.ple_hist), 256)?;
-            let ck: Ckpt<'g> = unsafe { std::mem::transmute(Ckpt { pos: 0, history: vec![], media: vec![], gdn, conv, ple, seq: 0, valid: false, used: 0 }) };
+            let ck: Ckpt<'g> = unsafe { std::mem::transmute(Ckpt { pos: 0, history: vec![], media: vec![], gdn, conv, ple, seq: 0, ikr: vec![], valid: false, used: 0 }) };
             self.ckpt.slots.push(ck);
             return Ok(self.ckpt.slots.len() - 1);
         }
         Ok((0..self.ckpt.slots.len()).min_by_key(|&i| self.ckpt.slots[i].used).unwrap())
+    }
+
+    /// The indexer raw-key ring rows of the open block before `pos` per attention layer (ring mode; empty else): read
+    /// (`put` None) or written back.
+    fn ikr_open_block(&self, put: Option<&[Vec<u8>]>) -> Result<Vec<Vec<u8>>> {
+        if kv_cpu_mode() == KvMode::Gpu {
+            return Ok(vec![]);
+        }
+        let ratio = self.m.cfg.indexer_compress_ratio as usize;
+        let pos = self.pos as usize;
+        let row = 128 * 2;
+        let mut out = vec![];
+        for (j, b) in self.ikraw.iter().flatten().enumerate() {
+            let base = self.sp(b) as *mut u8;
+            let mut v = vec![];
+            for p in pos - pos % ratio..pos {
+                let at = unsafe { base.add((p % IKRAW_RING) * row) };
+                match put {
+                    None => v.extend_from_slice(unsafe { std::slice::from_raw_parts(at, row) }),
+                    Some(saved) => {
+                        let src = &saved[j][(p - (pos - pos % ratio)) * row..][..row];
+                        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), at, row) };
+                    }
+                }
+            }
+            out.push(v);
+        }
+        Ok(out)
     }
 
     fn ckpt_copy(&self, i: usize, save: bool) -> Result<()> {
@@ -78,6 +109,8 @@ impl<'g> Engine<'g> {
         }
         let i = self.ckpt_slot()?;
         self.ckpt_copy(i, true)?;
+        let ikr = self.ikr_open_block(None)?;
+        self.ckpt.slots[i].ikr = ikr;
         self.ckpt.clock += 1;
         let (pos, history, clock) = (self.pos, self.history.clone(), self.ckpt.clock);
         let media = media_in(&self.req_media, history.len());
@@ -138,6 +171,7 @@ impl<'g> Engine<'g> {
     /// longest usable checkpoint (or clears the state) and plans the chunks; prefill_run runs them.
     pub fn prefill_plan(&mut self, ids: &[u32], save_at: Option<usize>) -> Result<PrefillPlan> {
         let m_max = self.prefill.as_ref().map(|p| p.m_max).context("prefill not enabled")?;
+        self.offload_prepare(true)?;
         let reused = match self.ckpt_lookup(ids) {
             Some((i, n)) => {
                 self.ckpt_copy(i, false)?;
@@ -147,6 +181,10 @@ impl<'g> Engine<'g> {
                 ck.used = clock;
                 self.pos = ck.pos;
                 self.history = ck.history.clone();
+                // the open block's indexer raw keys (ring mode)
+                let ikr = std::mem::take(&mut self.ckpt.slots[i].ikr);
+                self.ikr_open_block(Some(&ikr))?;
+                self.ckpt.slots[i].ikr = ikr;
                 n
             }
             None => {
@@ -179,6 +217,26 @@ impl<'g> Engine<'g> {
         let mtp = self.mtp.is_some();
         let (mut next, mut draft) = (0, 0);
         let mut ran = 0;
+        if self.off.is_some() && chunks == usize::MAX {
+            // MoE offload: the chunks up to each save point in one call (layer-grouped: each cold expert read once
+            // per segment, not once per chunk; with MTP the MTP layer over every chunk)
+            while p.done < p.bounds.len() {
+                let a = p.bounds[p.done].0;
+                let mut e = p.done;
+                while e + 1 < p.bounds.len() && p.saves.binary_search(&p.bounds[e].1).is_err() {
+                    e += 1;
+                }
+                let b = p.bounds[e].1;
+                let after = if e + 1 < p.bounds.len() { Some(p.ids[b]) } else { None };
+                (next, draft) = self.prefill_seg(&p.ids[a..b], mtp.then_some(after))?;
+                if p.saves.binary_search(&b).is_ok() {
+                    self.save_checkpoint()?;
+                }
+                p.done = e + 1;
+            }
+            self.cur_media = self.req_media.clone();
+            return Ok(Some((next, draft, p.reused)));
+        }
         while p.done < p.bounds.len() && ran < chunks {
             let (a, b) = p.bounds[p.done];
             let last = p.done + 1 == p.bounds.len();

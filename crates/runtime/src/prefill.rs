@@ -18,10 +18,13 @@ pub struct Prefill<'g> {
     _module_gemm: Module<'g>,
     _module_moe: Module<'g>,
     _module_moe_xmx: Module<'g>,
+    /// MoE offload: the expert-table DPAS and row kernels.
+    _module_moe_xmx_t: Option<Module<'g>>,
+    _module_moe_t: Option<Module<'g>>,
     /// GEMM tile: (tokens per sub-group = 8 TM, rows per sub-group = 16 TN, sub-groups per work-group)
     gemm_tile: (u32, u32, u32),
     /// name -> (buffer, row stride in bytes)
-    bufs: std::collections::HashMap<&'static str, (Buf<'g>, usize)>,
+    pub(super) bufs: std::collections::HashMap<&'static str, (Buf<'g>, usize)>,
     pub m_max: usize,
     /// Verify (P8): rows whose state is snapshotted (M - 1 while verifying, else 0), and the snapshot buffers.
     nsnap: std::cell::Cell<u32>,
@@ -42,6 +45,8 @@ pub(crate) enum VJob {
     SkM { w: *const u16, x: *const u16, ldx: usize, part: *mut f32, ldp: usize, n: usize, s: usize, k: usize, r0: usize, r1: usize, m: usize },
     Head { x: *const u16, ldx: usize, k: usize, r0: usize, m: usize, bv: *mut f32, bi: *mut u32, ldb: usize, slot: usize },
     Shared { wgu: *const u16, wdn: *const u16, x: *const u16, ldx: usize, out: *mut u16, ldo: usize, m: usize },
+    /// MoE offload handoff of layer l (after the rows' routing): every row's `k` ids at `ids + t * stride` resident.
+    Offload { l: usize, ids: *const u8, stride: usize, m: usize, k: usize },
 }
 
 /// CPU+GPU split of verify chunks (P8): GPU signals x-ready (event 2i), computes its rows, waits for the CPU
@@ -115,7 +120,15 @@ impl<'g> Engine<'g> {
     pub fn enable_prefill(&mut self, m_max: usize) -> Result<()> {
         let gpu = self.gpu;
         let c = &self.m.cfg;
-        let module = if kv8() { gpu.module(kernels::QWEN4_PREFILL_KV8, "qwen4_prefill_kv8")? } else { gpu.module(kernels::QWEN4_PREFILL, "qwen4_prefill")? };
+        let module = match (kv8(), kv_cpu_mode()) {
+            (_, KvMode::Cpu | KvMode::CpuCheck) => {
+                // a chunk writes and compresses its rows' raw keys within the ring (+ the open block before it)
+                anyhow::ensure!(m_max + 2 * c.indexer_compress_ratio as usize <= crate::engine::IKRAW_RING, "prefill chunk {m_max} too large for the indexer raw-key ring");
+                gpu.module(kernels::QWEN4_PREFILL_KV8_RING, "qwen4_prefill_kv8_ring")?
+            }
+            (true, _) => gpu.module(kernels::QWEN4_PREFILL_KV8, "qwen4_prefill_kv8")?,
+            (false, _) => gpu.module(kernels::QWEN4_PREFILL, "qwen4_prefill")?,
+        };
         let module_xmx = if kv8() { gpu.module(kernels::QWEN4_PREFILL_XMX_KV8, "qwen4_prefill_xmx_kv8")? } else { gpu.module(kernels::QWEN4_PREFILL_XMX, "qwen4_prefill_xmx")? };
         // GEMM tile variant (tuning): "" = TM 8 / TN 2 / 4 sub-groups
         let (gbin, gemm_tile): (&[u8], (u32, u32, u32)) = match std::env::var("Q4_PF_GEMM").as_deref() {
@@ -156,6 +169,28 @@ impl<'g> Engine<'g> {
         for n in ["moe_gu_dpas_i4", "moe_down_dpas_i4", "moe_gate_up_dpas_bf", "moe_down_dpas_bf"] {
             kern.insert(n, module_moe_xmx.kernel(n)?);
         }
+        let module_moe_t = if let Some(o) = self.off.as_ref() {
+            let mt = if o.group == 32 { gpu.module(kernels::QWEN4_MOE_T_G32, "qwen4_moe_t_g32")? } else { gpu.module(kernels::QWEN4_MOE_T, "qwen4_moe_t")? };
+            for n in ["moe_gate_up_g4_i4_t", "moe_down_g4_i4_t", "moe_gate_up_g8_i4_t", "moe_down_g8_i4_t"] {
+                let k = mt.kernel(n)?;
+                k.set_indirect_access()?; // the experts are read through the table
+                kern.insert(n, k);
+            }
+            Some(mt)
+        } else {
+            None
+        };
+        let module_moe_xmx_t = if let Some(o) = self.off.as_ref() {
+            let mt = if o.group == 32 { gpu.module(kernels::QWEN4_MOE_XMX_T_G32, "qwen4_moe_xmx_t_g32")? } else { gpu.module(kernels::QWEN4_MOE_XMX_T, "qwen4_moe_xmx_t")? };
+            for n in ["moe_gu_dpas_i4_t", "moe_down_dpas_i4_t"] {
+                let k = mt.kernel(n)?;
+                k.set_indirect_access()?; // the experts are read through the table
+                kern.insert(n, k);
+            }
+            Some(mt)
+        } else {
+            None
+        };
         let (h, hc) = (c.hidden_size as usize, c.hc_count as usize);
         let conv_ch = (2 * c.linear_num_key_heads * c.linear_key_head_dim + c.linear_num_value_heads * c.linear_value_head_dim) as usize;
         let nv = c.linear_num_value_heads as usize;
@@ -166,6 +201,11 @@ impl<'g> Engine<'g> {
         let (k, mi) = (c.num_experts_per_tok as usize, c.moe_intermediate_size as usize);
         let rows: &[(&'static str, usize)] = &[
             ("ctl", 16),
+            // embedding in process memory: row t staged here, read through emb_ctl row t (token = t)
+            ("emb_stage", if self.emb_cpu.is_some() { h * 2 } else { 64 }),
+            ("emb_ctl", 16),
+            ("mtp_stage", if self.emb_cpu.is_some() { h * 2 } else { 64 }),
+            ("iota", 4),
             ("cs", 128),
             ("sn", 128),
             ("csb", 128),
@@ -241,14 +281,25 @@ impl<'g> Engine<'g> {
             let b = gpu.alloc(MemKind::Shared, stride * m_max, 256)?;
             bufs.insert(name, (b, stride));
         }
+        for (t, v) in bufs.get_mut("emb_ctl").unwrap().0.as_slice_mut::<u32>().chunks_mut(4).enumerate() {
+            v.copy_from_slice(&[0, t as u32, 0, 0]);
+        }
+        for (t, v) in bufs.get_mut("iota").unwrap().0.as_slice_mut::<u32>().iter_mut().enumerate() {
+            *v = t as u32;
+        }
         let kern: std::collections::HashMap<&'static str, Kernel<'g>> = unsafe { std::mem::transmute(kern) };
         let module: Module<'g> = unsafe { std::mem::transmute(module) };
         let module_xmx: Module<'g> = unsafe { std::mem::transmute(module_xmx) };
         let module_gemm: Module<'g> = unsafe { std::mem::transmute(module_gemm) };
         let module_moe: Module<'g> = unsafe { std::mem::transmute(module_moe) };
         let module_moe_xmx: Module<'g> = unsafe { std::mem::transmute(module_moe_xmx) };
+        let module_moe_xmx_t: Option<Module<'g>> = unsafe { std::mem::transmute(module_moe_xmx_t) };
+        let module_moe_t: Option<Module<'g>> = unsafe { std::mem::transmute(module_moe_t) };
         let bufs: std::collections::HashMap<&'static str, (Buf<'g>, usize)> = unsafe { std::mem::transmute(bufs) };
-        self.prefill = Some(Prefill { kern, _module: module, _module_xmx: module_xmx, _module_gemm: module_gemm, _module_moe: module_moe, _module_moe_xmx: module_moe_xmx, gemm_tile, bufs, m_max, nsnap: std::cell::Cell::new(0), snaps: None, vsplit: None, vreg: (0..9).map(|_| None).collect(), force_scalar: std::cell::Cell::new(false), chunk_media: std::cell::Cell::new(false) });
+        if let Some(kv) = self.kv.as_mut() {
+            kv.ensure_rows(gpu, m_max.max(8))?;
+        }
+        self.prefill = Some(Prefill { kern, _module: module, _module_xmx: module_xmx, _module_gemm: module_gemm, _module_moe: module_moe, _module_moe_xmx: module_moe_xmx, _module_moe_xmx_t: module_moe_xmx_t, _module_moe_t: module_moe_t, gemm_tile, bufs, m_max, nsnap: std::cell::Cell::new(0), snaps: None, vsplit: None, vreg: (0..9).map(|_| None).collect(), force_scalar: std::cell::Cell::new(false), chunk_media: std::cell::Cell::new(false) });
         Ok(())
     }
 
@@ -442,6 +493,10 @@ impl<'g> Engine<'g> {
 
     /// Allocates the verify snapshots for up to `kmax` drafts (rows 0 .. kmax - 1 of a kmax + 1 row chunk).
     pub fn enable_verify(&mut self, kmax: usize) -> Result<()> {
+        if let Some(kv) = self.kv.as_ref() {
+            // the persistent staging areas hold the union of up to kmax + 1 verify rows' selections
+            kv.ensure_pers(self.gpu, kmax + 1)?;
+        }
         anyhow::ensure!(self.prefill.as_ref().is_some_and(|p| p.m_max > kmax), "prefill chunk must exceed the draft count");
         let gpu = self.gpu;
         let c = self.m.cfg.clone();
@@ -568,8 +623,17 @@ impl<'g> Engine<'g> {
                 std::hint::spin_loop();
             }
             let t1 = std::time::Instant::now();
-            let kind = match job { VJob::Bf16M { .. } => "bf16m", VJob::SkM { .. } => "skm", VJob::Head { .. } => "head", VJob::Shared { .. } => "shared" };
+            let kind = match job { VJob::Bf16M { .. } => "bf16m", VJob::SkM { .. } => "skm", VJob::Head { .. } => "head", VJob::Shared { .. } => "shared", VJob::Offload { .. } => "offload" };
             match *job {
+                VJob::Offload { l, ids, stride, m, k } => {
+                    // signals the point itself (also on an error)
+                    self.off.as_ref().unwrap().serve_rows_layer(l, ids, stride, m, k, &vs.events[2 * i + 1])?;
+                    let e = vs.stats.entry(kind).or_insert((0, 0.0, 0.0));
+                    e.0 += 1;
+                    e.1 += (t1 - t0).as_secs_f64();
+                    e.2 += t1.elapsed().as_secs_f64();
+                    continue;
+                }
                 VJob::Bf16M { w, x, ldx, out, ldo, k, r0, r1, m } => {
                     to_f(&mut vs.xf, x, ldx, k, m);
                     pool.run(crate::cpu::Job::Bf16M { w, x: vs.xf.as_ptr(), out, ldo, k, m }, r0, r1, 16);
@@ -681,9 +745,12 @@ impl<'g> Engine<'g> {
             let pts = self.prefill.as_ref().unwrap().vreg[m].as_ref().unwrap().1.clone();
             self.vpoints_used.set(pts.len());
             self.gpu.submit(&self.prefill.as_ref().unwrap().vreg[m].as_ref().unwrap().0, &self.fence)?;
+            let off_points = pts.iter().any(|p| matches!(p, VJob::Offload { .. }));
             self.serve_points(pts)?;
+            self.serve_offload_rows(m, off_points)?;
             self.fence.wait().map_err(|e| anyhow::anyhow!("{e} (verify, slot {}, pos {})", self.seq, self.pos))?;
             self.fence.reset()?;
+            self.reset_handoff_events()?;
             self.reset_vsplit_events(false)
         })();
         self.verify_mode.set(false);
@@ -693,6 +760,15 @@ impl<'g> Engine<'g> {
         self.pos += m as u32;
         let sn = self.prefill.as_ref().unwrap().snaps.as_ref().unwrap();
         Ok(sn.amax.as_slice::<u32>()[..toks.len()].to_vec())
+    }
+
+    /// MoE offload: the expert handoffs of a replayed verify / batch list of `m` rows (unless they were verify split
+    /// points, served with those).
+    fn serve_offload_rows(&self, m: usize, as_points: bool) -> Result<()> {
+        if as_points || (self.off.is_none() && self.kv.is_none()) {
+            return Ok(());
+        }
+        self.serve_handoffs(crate::engine::Rows::Chunk(m), 0..self.m.layers.len())
     }
 
     /// Host side of a batch step: row t = (sequence slot, its next token) at that slot's position (control block with
@@ -714,6 +790,7 @@ impl<'g> Engine<'g> {
         }
         let ple_map = self.w.ple_map.as_ref();
         let pf = self.prefill.as_mut().unwrap();
+        let mut ple_all = vec![];
         for (t, (pos, tok, s, ng, cs, sn, csb, snb)) in per.into_iter().enumerate() {
             let put16 = |b: &mut (Buf<'g>, usize), v: &[u16]| {
                 let x = b.0.as_slice_mut::<u16>();
@@ -730,6 +807,11 @@ impl<'g> Engine<'g> {
                 let o = t * *stride / 4;
                 x[o..o + 4].copy_from_slice(&[pos, tok, s, 0]);
             }
+            if let Some(e) = self.emb_cpu.as_ref() {
+                let h2 = c.hidden_size as usize * 2;
+                let (b, stride) = pf.bufs.get_mut("emb_stage").unwrap();
+                b.as_slice_mut::<u8>()[t * *stride..t * *stride + h2].copy_from_slice(&e[tok as usize * h2..(tok as usize + 1) * h2]);
+            }
             put16(pf.bufs.get_mut("cs").unwrap(), &cs);
             put16(pf.bufs.get_mut("sn").unwrap(), &sn);
             put16(pf.bufs.get_mut("csb").unwrap(), &csb);
@@ -740,9 +822,10 @@ impl<'g> Engine<'g> {
                 let o = t * *stride / 8;
                 x[o..o + 16].copy_from_slice(&ng);
             }
-            if let Some(pm) = ple_map {
-                stage_ple_rows(pm, pf, t, &ng);
-            }
+            ple_all.push((t, ng));
+        }
+        if let Some(pm) = ple_map {
+            stage_ple_rows(pm, pf, &ple_all);
         }
         pf.chunk_media.set(false);
         Ok(())
@@ -804,9 +887,12 @@ impl<'g> Engine<'g> {
             let pts = self.blists.last().unwrap().2.clone();
             self.vpoints_used.set(pts.len());
             self.gpu.submit(&self.blists.last().unwrap().1, &self.fence)?;
+            let off_points = pts.iter().any(|p| matches!(p, VJob::Offload { .. }));
             self.serve_points(pts)?;
+            self.serve_offload_rows(m, off_points)?;
             self.fence.wait().map_err(|e| anyhow::anyhow!("{e} (batch step, rows {rows:?})"))?;
             self.fence.reset()?;
+            self.reset_handoff_events()?;
             self.reset_vsplit_events(false)
         })();
         self.verify_mode.set(false);
@@ -895,6 +981,9 @@ impl<'g> Engine<'g> {
     pub fn prefill_mtp(&mut self, tokens: &[u32]) -> Result<(u32, u32)> {
         let m_max = self.prefill.as_ref().map(|p| p.m_max).context("prefill not enabled")?;
         anyhow::ensure!(self.mtp.is_some(), "MTP not enabled");
+        if self.off.is_some() {
+            return self.prefill_seg(tokens, Some(None));
+        }
         let chunks: Vec<&[u32]> = tokens.chunks(m_max).collect();
         let (mut next, mut draft) = (0, 0);
         for (i, chunk) in chunks.iter().enumerate() {
@@ -923,7 +1012,18 @@ impl<'g> Engine<'g> {
         let p = "mtp.layers.0";
         // fusion (R holds the target streams of the rows)
         self.rmsnorm_m("R", self.wp("mtp.pre_fc_norm_hidden.weight")?, "mtp_Rn", hc * h, 1, m)?;
-        self.plaunch("mtp_embed_m", &[self.wp("model.language_model.embed_tokens.weight")?, self.pr("mtp_ids", 0, 0, 4), self.pr16("mtp_e", 0), Arg::U32(self.ld("mtp_e", 2)), Arg::U32(h), Arg::U32(m as u32)], (h * m as u32).div_ceil(256), 256)?;
+        if let Some(e) = self.emb_cpu.as_ref() {
+            // the embedding in process memory: row t of `ids` staged at row t, read through the ids 0..m
+            let h2 = h as usize * 2;
+            let (b, stride) = &self.prefill.as_ref().unwrap().bufs["mtp_stage"];
+            let d = b.ptr as *mut u8;
+            for (t, &tok) in ids.iter().enumerate() {
+                unsafe { std::ptr::copy_nonoverlapping(e.as_ptr().add(tok as usize * h2), d.add(t * stride), h2) };
+            }
+            self.plaunch("mtp_embed_m", &[self.pr16("mtp_stage", 0), self.pr("iota", 0, 0, 4), self.pr16("mtp_e", 0), Arg::U32(self.ld("mtp_e", 2)), Arg::U32(h), Arg::U32(m as u32)], (h * m as u32).div_ceil(256), 256)?;
+        } else {
+            self.plaunch("mtp_embed_m", &[self.wp("model.language_model.embed_tokens.weight")?, self.pr("mtp_ids", 0, 0, 4), self.pr16("mtp_e", 0), Arg::U32(self.ld("mtp_e", 2)), Arg::U32(h), Arg::U32(m as u32)], (h * m as u32).div_ceil(256), 256)?;
+        }
         self.rmsnorm_m("mtp_e", self.wp("mtp.pre_fc_norm_embedding.weight")?, "mtp_en", h, 1, m)?;
         self.gemm(self.wp("mtp.fc_embedding.weight")?, "mtp_en", "mtp_E", h, h, m)?;
         self.gemm_ld(self.wp("mtp.fc_hidden.weight")?, "mtp_Rn", h as usize, "mtp_Y", h as usize, h, h, m * hc as usize)?;
@@ -971,12 +1071,135 @@ impl<'g> Engine<'g> {
     /// Runs the prompt through the model in chunks; returns the greedy token after the last prompt token (as `step`).
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
         let m_max = self.prefill.as_ref().map(|p| p.m_max).context("prefill not enabled")?;
+        self.offload_prepare(false)?;
+        if let Some(g) = self.off.as_ref().map(|o| o.prefill_group()) {
+            if tokens.len() > m_max && g < self.m.layers.len() && !self.verify_mode.get() {
+                return Ok(self.prefill_seg(tokens, None)?.0);
+            }
+        }
         let mut next = 0;
         for (i, chunk) in tokens.chunks(m_max).enumerate() {
             let last = (i + 1) * m_max >= tokens.len();
             next = self.prefill_chunk(chunk, last)?;
         }
         Ok(next)
+    }
+
+    /// Layer-grouped prefill (MoE offload): for each group of `g` layers every chunk runs through the
+    /// group, its R and n (the state a chunk carries from layer to layer) saved between groups; T1 keeps the group's
+    /// cold experts across the chunks, so each is read once per prompt instead of once per chunk. The chunks, the
+    /// kernels and every layer's per-position order are those of the chunk-major prefill: the same result.
+    /// `mtp`: also the MTP layer over every chunk, right after the chunk's last layer (as prefill_mtp), with the
+    /// token after the tokens (Some) or, at the prompt's end (None), the greedy next token and the first draft.
+    /// Returns (greedy token after the tokens, draft or 0).
+    fn prefill_grouped(&mut self, tokens: &[u32], g: usize, mtp: Option<Option<u32>>) -> Result<(u32, u32)> {
+        let m_max = self.prefill.as_ref().unwrap().m_max;
+        let (n, nl, start) = (tokens.len(), self.m.layers.len(), self.pos as usize);
+        anyhow::ensure!(start + n <= self.max_ctx, "context full");
+        anyhow::ensure!(self.history.len() == start, "prefill: history {} at position {start}", self.history.len());
+        let ple = self.m.ple_layer as usize;
+        let (sr, sn) = { let pf = self.prefill.as_ref().unwrap(); (pf.bufs["R"].1, pf.bufs["n"].1) };
+        let carry = self.gpu.alloc(MemKind::Device, n * (sr + sn), 256).context("layer-grouped prefill: R / n of the prompt")?;
+        let (cr, cn) = (carry.ptr as *mut u8, unsafe { (carry.ptr as *mut u8).add(n * sr) });
+        let chunks: Vec<(usize, usize)> = (0..n).step_by(m_max).map(|s| (s, (s + m_max).min(n))).collect();
+        // the PLE table rows of the whole prompt read on a background thread, chunk by chunk, while the GPU runs the
+        // earlier chunks (the reads, ~1 s for 4.6K tokens on a laptop NVMe disk, were in the critical path)
+        let (mut next, mut draft) = (0, 0);
+        let ple_bg = match self.w.ple_map.as_ref() {
+            Some(pm) => {
+                let full: Vec<u32> = self.history.iter().chain(tokens).copied().collect();
+                let rows: Vec<[u64; 16]> = (0..n).map(|t| self.ngram_rows_of(&full[..start + t + 1])).collect();
+                Some(PleBg::start(pm, rows, chunks.clone()))
+            }
+            None => None,
+        };
+        // Q4_PF_TIMES=1: host side / recording / GPU wait seconds
+        let times = std::env::var("Q4_PF_TIMES").is_ok_and(|v| v == "1");
+        let mut tm = [0f64; 4];
+        for l0 in (0..nl).step_by(g) {
+            let l1 = (l0 + g).min(nl);
+            for (ci, &(s, e)) in chunks.iter().enumerate() {
+                let m = e - s;
+                // the chunk's host side again (control blocks, RoPE, n-gram rows; the PLE rows only for the group
+                // with the PLE layer)
+                self.pos = (start + s) as u32;
+                self.history.truncate(start + s);
+                let t0 = std::time::Instant::now();
+                let with_ple = l0 <= ple && ple < l1;
+                self.prefill_host_ple(&tokens[s..e], with_ple && ple_bg.is_none())?;
+                if let (true, Some(bg)) = (with_ple, ple_bg.as_ref()) {
+                    bg.stage(ci, self.w.ple_map.as_ref().unwrap(), self.prefill.as_mut().unwrap())?;
+                }
+                tm[if with_ple { 3 } else { 0 }] += t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                let (r, nb) = { let pf = self.prefill.as_ref().unwrap(); (pf.bufs["R"].0.ptr, pf.bufs["n"].0.ptr) };
+                if l0 > 0 {
+                    self.list.copy(r, unsafe { cr.add(s * sr) } as *const _, m * sr, None, &[])?;
+                    self.list.copy(nb, unsafe { cn.add(s * sn) } as *const _, m * sn, None, &[])?;
+                }
+                self.emit_chunk_layers(m, ci + 1 == chunks.len() && l1 == nl, l0, l1)?;
+                if l1 < nl {
+                    self.list.copy(unsafe { cr.add(s * sr) } as *mut _, r, m * sr, None, &[])?;
+                    self.list.copy(unsafe { cn.add(s * sn) } as *mut _, nb, m * sn, None, &[])?;
+                }
+                tm[1] += t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                self.list.host_sync()?;
+                tm[2] += t0.elapsed().as_secs_f64();
+                if !self.prof_events.is_empty() {
+                    self.collect_prefill_profile()?;
+                }
+                self.nan_check("prefill chunk");
+                if ci + 1 == chunks.len() && l1 == nl {
+                    // the greedy token after the prompt, before the MTP draft head reuses amax
+                    next = self.bufs["amax"].as_slice::<u32>()[0];
+                }
+                if let (Some(after), true) = (mtp, l1 == nl) {
+                    // the chunk's final streams are in R now
+                    let last = ci + 1 == chunks.len();
+                    let nx = if !last { tokens[e] } else { after.unwrap_or(next) };
+                    let mut ids = tokens[s + 1..e].to_vec();
+                    ids.push(nx);
+                    draft = self.mtp_chunk(&ids, last && after.is_none())?;
+                }
+            }
+        }
+        if times {
+            eprintln!("layer-grouped prefill: {g} layers per group, {} chunks; host side {:.2} s (+ {:.2} s with the PLE rows), emit (incl. per-layer expert handoffs) {:.2} s, final wait {:.2} s", chunks.len(), tm[0], tm[3], tm[1], tm[2]);
+        }
+        self.pos = (start + n) as u32;
+        Ok((next, draft))
+    }
+
+    /// MoE offload: a prompt segment, layer-grouped when it spans chunks (else chunk by chunk), with the MTP layer as
+    /// in prefill_grouped when `mtp` is Some. Returns (greedy token after the segment, draft or 0).
+    pub(super) fn prefill_seg(&mut self, tokens: &[u32], mtp: Option<Option<u32>>) -> Result<(u32, u32)> {
+        let m_max = self.prefill.as_ref().map(|p| p.m_max).context("prefill not enabled")?;
+        self.offload_prepare(false)?;
+        let g = self.off.as_ref().map_or(usize::MAX, |o| o.prefill_group());
+        if tokens.len() > m_max && g < self.m.layers.len() && !self.verify_mode.get() {
+            // super-chunks of at most grouped_cap() tokens: the prompt state saved between layer groups stays bounded
+            let cap = (grouped_cap() / m_max).max(1) * m_max;
+            let parts: Vec<&[u32]> = tokens.chunks(cap).collect();
+            let mut out = (0, 0);
+            for (i, part) in parts.iter().enumerate() {
+                let after = if i + 1 < parts.len() { Some(parts[i + 1][0]) } else { None };
+                out = self.prefill_grouped(part, g, mtp.map(|a| after.or(a)))?;
+            }
+            return Ok(out);
+        }
+        let chunks: Vec<&[u32]> = tokens.chunks(m_max).collect();
+        let (mut next, mut draft) = (0, 0);
+        for (i, chunk) in chunks.iter().enumerate() {
+            let last = i + 1 == chunks.len();
+            next = self.prefill_chunk(chunk, last)?;
+            if let Some(after) = mtp {
+                let mut ids: Vec<u32> = chunk[1..].to_vec();
+                ids.push(if !last { chunks[i + 1][0] } else { after.unwrap_or(next) });
+                draft = self.mtp_chunk(&ids, last && after.is_none())?;
+            }
+        }
+        Ok((next, draft))
     }
 
     pub(super) fn prefill_chunk(&mut self, toks: &[u32], last: bool) -> Result<u32> {
@@ -1000,11 +1223,17 @@ impl<'g> Engine<'g> {
 
     /// Host side of a chunk at the current position, as step(): history, control blocks, RoPE rows, n-gram rows.
     fn prefill_host(&mut self, toks: &[u32]) -> Result<()> {
+        self.prefill_host_ple(toks, true)
+    }
+
+    /// As prefill_host; `ple`: also stage the PLE table rows.
+    fn prefill_host_ple(&mut self, toks: &[u32], ple: bool) -> Result<()> {
         let m = toks.len();
         anyhow::ensure!(self.pos as usize + m <= self.max_ctx, "context full");
         let c = self.m.cfg.clone();
         // host side per token, as step(): history, control block, RoPE tables, n-gram rows
         let mut media = false;
+        let mut ple_all = vec![];
         for (t, &tok) in toks.iter().enumerate() {
             let idx = self.pos as usize + t;
             let vr = self.req_media.iter().find(|m| idx >= m.0 && idx < m.0 + m.1).map_or(u32::MAX, |m| (m.2 + idx - m.0) as u32);
@@ -1031,6 +1260,11 @@ impl<'g> Engine<'g> {
                 let o = t * *stride / 4;
                 s[o..o + 4].copy_from_slice(&[pos, tok, pos, 0]);
             }
+            if let Some(e) = self.emb_cpu.as_ref() {
+                let h2 = c.hidden_size as usize * 2;
+                let (b, stride) = pf.bufs.get_mut("emb_stage").unwrap();
+                b.as_slice_mut::<u8>()[t * *stride..t * *stride + h2].copy_from_slice(&e[tok as usize * h2..(tok as usize + 1) * h2]);
+            }
             put16(pf.bufs.get_mut("cs").unwrap(), &cs);
             put16(pf.bufs.get_mut("sn").unwrap(), &sn);
             put16(pf.bufs.get_mut("csb").unwrap(), &csb);
@@ -1041,30 +1275,44 @@ impl<'g> Engine<'g> {
                 let o = t * *stride / 8;
                 s[o..o + 16].copy_from_slice(&rows);
             }
-            if let Some(pm) = self.w.ple_map.as_ref() {
-                stage_ple_rows(pm, pf, t, &rows);
-            }
+            ple_all.push((t, rows));
+        }
+        if let Some(pm) = self.w.ple_map.as_ref().filter(|_| ple) {
+            stage_ple_rows(pm, self.prefill.as_mut().unwrap(), &ple_all);
         }
         self.prefill.as_ref().unwrap().chunk_media.set(media);
         Ok(())
     }
 
     fn emit_chunk(&self, m: usize, last: bool) -> Result<()> {
+        self.emit_chunk_layers(m, last, 0, self.m.layers.len())
+    }
+
+    /// emit_chunk for layers [l0, l1): the embedding only from layer 0, the head only after the last layer (`last`).
+    fn emit_chunk_layers(&self, m: usize, last: bool, l0: usize, l1: usize) -> Result<()> {
         let c = self.m.cfg.clone();
         let lm = "model.language_model";
         let (h, hc, lr) = (c.hidden_size, c.hc_count, c.hc_lowrank);
         let eps = c.rms_norm_eps as f32;
         let rot = (c.head_dim as f64 * c.partial_rotary_factor) as u32;
         let ctl = |t: usize| self.pr("ctl", t, 0, 4);
-        if self.batched() {
-            self.plaunch("embed_m", &[self.wp(&format!("{lm}.embed_tokens.weight"))?, self.pr16("R", 0), Arg::U32(self.ld("R", 2)), Arg::U32(h), Arg::U32(hc), ctl(0), Arg::U32(m as u32)], (h * m as u32).div_ceil(256), 256)?;
+        // the embedding in process memory: the staged rows (row t through emb_ctl row t)
+        let cpu_emb = self.emb_cpu.is_some();
+        let emb = if cpu_emb { self.pr16("emb_stage", 0) } else { self.wp(&format!("{lm}.embed_tokens.weight"))? };
+        let ectl = |t: usize| if cpu_emb { self.pr("emb_ctl", t, 0, 4) } else { ctl(t) };
+        if l0 > 0 {
+            // a later layer group: R and n restored by the caller
+        } else if self.batched() {
+            self.plaunch("embed_m", &[emb, self.pr16("R", 0), Arg::U32(self.ld("R", 2)), Arg::U32(h), Arg::U32(hc), ectl(0), Arg::U32(m as u32)], (h * m as u32).div_ceil(256), 256)?;
         } else {
             for t in 0..m {
-                self.launch("embed", &[self.wp(&format!("{lm}.embed_tokens.weight"))?, self.pr16("R", t), Arg::U32(h), Arg::U32(hc), ctl(t)], h.div_ceil(256), 256)?;
+                let emb = if self.emb_cpu.is_some() { self.pr16("emb_stage", t) } else { emb };
+                let ectl = if self.emb_cpu.is_some() { self.pr("emb_ctl", 0, 0, 4) } else { ctl(t) };
+                self.launch("embed", &[emb, self.pr16("R", t), Arg::U32(h), Arg::U32(hc), ectl], h.div_ceil(256), 256)?;
             }
         }
         // image tokens: the vision tower's embeddings replace the token embeddings (masked_scatter)
-        if self.prefill.as_ref().unwrap().chunk_media.get() && std::env::var("Q4_DBG_NO_MEDIA").is_err() {
+        if l0 == 0 && self.prefill.as_ref().unwrap().chunk_media.get() && std::env::var("Q4_DBG_NO_MEDIA").is_err() {
             let me = self.media_emb.as_ref().context("image tokens without media embeddings")?;
             self.plaunch(
                 "embed_media_m",
@@ -1075,6 +1323,9 @@ impl<'g> Engine<'g> {
         }
         let nl = self.m.layers.len();
         for (l, kind) in self.m.layers.iter().enumerate() {
+            if l < l0 || l >= l1 {
+                continue;
+            }
             let p = format!("{lm}.layers.{l}");
             if l as u32 == self.m.ple_layer {
                 if self.batched() {
@@ -1134,6 +1385,9 @@ impl<'g> Engine<'g> {
                 Some(format!("{lm}.layers.{}.attn_hyper_connection", l + 1))
             };
             self.moe_m(&p, l, next.as_deref(), m)?;
+        }
+        if l1 < nl {
+            return Ok(());
         }
         if self.prefill.as_ref().unwrap().nsnap.get() > 0 || self.verify_mode.get() {
             // verify: the mixer for every row, then the int8 head and its argmax per row
@@ -1399,10 +1653,59 @@ impl<'g> Engine<'g> {
         let (nq, nk) = (2 * nh * hd, nkv * hd);
         let afrac = self.split.as_ref().map_or(0.0, |s| s.gdn_frac);
         self.gemm_vs(self.w.group(&format!("{p}.attn_in"))?, "mixed", "attn_in", nq + 2 * nk + (inh + c.indexer_kv_heads) * ihd, h, m, afrac)?;
-        let (kc, vc) = (Arg::Ptr(self.sp(self.kcache[l].as_ref().unwrap())), Arg::Ptr(self.sp(self.vcache[l].as_ref().unwrap())));
+        // CPU KV: the K / V the kernels read are a staging area (verify rows: the layer's persistent one; the GPU cache
+        // only in the check mode)
+        let pers = self.kv_pers(crate::engine::Rows::Chunk(m));
+        let (kc, vc) = match self.kv.as_ref() {
+            Some(kv) if pers => {
+                let (pk, pv) = kv.pers_ptrs(l)?;
+                (Arg::Ptr(pk), Arg::Ptr(pv))
+            }
+            Some(kv) => (Arg::Ptr(kv.stage_k.ptr), Arg::Ptr(kv.stage_v.ptr)),
+            None => (Arg::Ptr(self.sp(self.kcache[l].as_ref().unwrap())), Arg::Ptr(self.sp(self.vcache[l].as_ref().unwrap()))),
+        };
         let (ikr, ikc) = (Arg::Ptr(self.sp(self.ikraw[l].as_ref().unwrap())), Arg::Ptr(self.sp(self.ikc[l].as_ref().unwrap())));
         let nb_max = (self.max_ctx as u32 / c.indexer_compress_ratio).div_ceil(16);
         let scale = 1.0f32 / (hd as f32).sqrt();
+        if self.in_batch() && self.kv.is_some() {
+            // CPU KV: every row's new KV row (staging row t) and selection first, one handoff, then the attention per
+            // row (the rows are independent)
+            let kv = self.kv.as_ref().unwrap();
+            let (sk, sv) = (Arg::Ptr(kv.stage_k.ptr), Arg::Ptr(kv.stage_v.ptr));
+            let knw = self.wp(&format!("{a}.k_norm.weight"))?;
+            for t in 0..m {
+                let ai = |o: u32| self.pr("attn_in", t, o as usize, 2);
+                let ctl = self.pr("ctl", t, 0, 4);
+                let kvctl = Arg::Ptr(unsafe { (kv.kvctl.ptr as *const u8).add(t * 16) } as *const std::ffi::c_void);
+                let (ikr, ikc) = (Arg::Ptr(self.rsp(self.ikraw[l].as_ref().unwrap(), t)), Arg::Ptr(self.rsp(self.ikc[l].as_ref().unwrap(), t)));
+                let (qo, ga, sel) = (self.pr16("qout", t), self.pr16("gate", t), self.pr("sel", t, 0, 4));
+                self.launch("attn_q_prep", &[ai(0), self.wp(&format!("{a}.q_norm.weight"))?, qo, ga, self.pr16("cs", t), self.pr16("sn", t), Arg::U32(hd), Arg::U32(rot), Arg::F32(eps)], nh, hd)?;
+                self.launch("attn_kv_prep", &[ai(nq), ai(nq + nk), knw, sk, sv, self.pr16("cs", t), self.pr16("sn", t), Arg::U32(hd), Arg::U32(rot), Arg::U32(nkv), Arg::F32(eps), kvctl], nkv, hd)?;
+                if self.kcache[l].is_some() {
+                    let (kc, vc) = (Arg::Ptr(self.rsp(self.kcache[l].as_ref().unwrap(), t)), Arg::Ptr(self.rsp(self.vcache[l].as_ref().unwrap(), t)));
+                    self.launch("attn_kv_prep", &[ai(nq), ai(nq + nk), knw, kc, vc, self.pr16("cs", t), self.pr16("sn", t), Arg::U32(hd), Arg::U32(rot), Arg::U32(nkv), Arg::F32(eps), ctl], nkv, hd)?;
+                }
+                self.launch(
+                    "idx_prep",
+                    &[ai(nq + 2 * nk), self.wp(&format!("{a}.indexer.q_layernorm.weight"))?, self.wp(&format!("{a}.indexer.k_layernorm.weight"))?, self.p("iq"), ikr, ikc,
+                      self.pr16("cs", t), self.pr16("sn", t), self.pr16("csb", t), self.pr16("snb", t), Arg::U32(inh), Arg::U32(rot), Arg::U32(c.indexer_compress_ratio), Arg::F32(eps), ctl],
+                    inh + 1,
+                    ihd,
+                )?;
+                self.launch("idx_score", &[self.p("iq"), ikc, self.p("score"), Arg::U32(inh), Arg::U32(c.indexer_compress_ratio), ctl], nb_max.max(1), 256)?;
+                self.launch(idx_select_name(), &[self.p("score"), sel, Arg::U32(c.indexer_compress_ratio), Arg::U32(c.indexer_budget), self.p("score_scr"), ctl], 1, 256)?;
+            }
+            self.kv_handoff(l, crate::engine::Rows::Chunk(m))?;
+            let ss = self.ld("sel", 4) as usize * 4;
+            for t in 0..m {
+                let ctl = self.pr("ctl", t, 0, 4);
+                let sel2 = Arg::Ptr(unsafe { (kv.sel2.ptr as *const u8).add(t * ss) } as *const std::ffi::c_void);
+                let (qo, ga, at) = (self.pr16("qout", t), self.pr16("gate", t), self.pr16("attn", t));
+                self.launch("attn_decode", &[qo, sk, sv, sel2, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
+                self.launch("attn_pv", &[sv, sel2, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl], nh * hd / 64, 64)?;
+            }
+            return self.gemm_sk_vs(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m, self.split.as_ref().map_or(0.0, |s| s.out_frac)).map(|_| ());
+        }
         if self.in_batch() {
             // continuous batching: every row is its own sequence: its slot's KV / indexer keys, the decode kernels
             // per row (the decode scratch iq / score / pscr reused row after row)
@@ -1429,6 +1732,10 @@ impl<'g> Engine<'g> {
             return self.gemm_sk_vs(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m, self.split.as_ref().map_or(0.0, |s| s.out_frac)).map(|_| ());
         }
         let bat = self.batched();
+        anyhow::ensure!(
+            self.kv.is_none() || (bat && std::env::var("Q4_PF_ATTN_TOK").map_or(true, |v| v != "1")),
+            "Q4_PF_TOKWISE=1 / Q4_PF_ATTN_TOK=1 with the KV cache in CPU memory (Q4_KV_CPU=1)"
+        );
         if bat && std::env::var("Q4_PF_ATTN_TOK").map_or(true, |v| v != "1") {
             let lda = self.ld("attn_in", 2);
             let ctl0 = self.pr("ctl", 0, 0, 4);
@@ -1439,13 +1746,24 @@ impl<'g> Engine<'g> {
                 nh * m as u32,
                 hd,
             )?;
+            let kv_ctl = self.kv.as_ref().map_or(ctl0, |kv| Arg::Ptr(kv.kvctl.ptr));
             self.plaunch(
                 "attn_kv_prep_m",
                 &[self.pr16("attn_in", 0), Arg::U32(lda), Arg::U32(nq), Arg::U32(nq + nk), self.wp(&format!("{a}.k_norm.weight"))?, kc, vc, self.pr16("cs", 0), self.pr16("sn", 0), Arg::U32(self.ld("cs", 2)),
-                  Arg::U32(hd), Arg::U32(rot), Arg::U32(nkv), Arg::F32(eps), ctl0],
+                  Arg::U32(hd), Arg::U32(rot), Arg::U32(nkv), Arg::F32(eps), kv_ctl],
                 nkv * m as u32,
                 hd,
             )?;
+            if self.kv.is_some() && self.kcache[l].is_some() {
+                let (gk, gv) = (Arg::Ptr(self.sp(self.kcache[l].as_ref().unwrap())), Arg::Ptr(self.sp(self.vcache[l].as_ref().unwrap())));
+                self.plaunch(
+                    "attn_kv_prep_m",
+                    &[self.pr16("attn_in", 0), Arg::U32(lda), Arg::U32(nq), Arg::U32(nq + nk), self.wp(&format!("{a}.k_norm.weight"))?, gk, gv, self.pr16("cs", 0), self.pr16("sn", 0), Arg::U32(self.ld("cs", 2)),
+                      Arg::U32(hd), Arg::U32(rot), Arg::U32(nkv), Arg::F32(eps), ctl0],
+                    nkv * m as u32,
+                    hd,
+                )?;
+            }
             self.plaunch(
                 "idx_prep_m",
                 &[self.pr16("attn_in", 0), Arg::U32(lda), Arg::U32(nq + 2 * nk), self.wp(&format!("{a}.indexer.q_layernorm.weight"))?, self.pr16("iq", 0), Arg::U32(self.ld("iq", 2)), ikr,
@@ -1490,30 +1808,58 @@ impl<'g> Engine<'g> {
                 m as u32,
                 256,
             )?;
-            // attn_prefill_dpas is built for head_dim 256 (registers-only accumulators)
-            if self.dpas() && nh / nkv == 8 && hd == 256 {
-                self.plaunch(
-                    "attn_prefill_dpas",
-                    &[self.pr16("qout", 0), Arg::U32(self.ld("qout", 2)), kc, vc, self.pr("sel", 0, 0, 4), Arg::U32(self.ld("sel", 4)), self.pr("pscr", 0, 0, 4), self.pr16("gate", 0), Arg::U32(self.ld("gate", 2)),
-                      self.pr16("attn", 0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::F32(scale), ctl0, Arg::U32(nh)],
-                    nkv * m as u32,
-                    16,
-                )?;
-            } else {
-            self.plaunch(
-                "attn_decode_m",
-                &[self.pr16("qout", 0), Arg::U32(self.ld("qout", 2)), kc, vc, self.pr("sel", 0, 0, 4), Arg::U32(self.ld("sel", 4)), self.pr("pscr", 0, 0, 4), self.pr16("gate", 0), Arg::U32(self.ld("gate", 2)),
-                  self.pr16("attn", 0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl0, Arg::U32(nh)],
-                nh * m as u32,
-                256,
-            )?;
-            self.plaunch(
-                "attn_pv_m",
-                &[vc, self.pr("sel", 0, 0, 4), Arg::U32(self.ld("sel", 4)), self.pr("pscr", 0, 0, 4), self.pr16("gate", 0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", 0), Arg::U32(self.ld("attn", 2)),
-                  Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl0, Arg::U32(nh)],
-                nh * m as u32 * hd / 64,
-                64,
-            )?;
+            // the attention of rows t0 .. t1 (pointers offset to row t0) over `sel`
+            let run_rows = |t0: usize, t1: usize, sel: Arg| -> Result<()> {
+                let mm = (t1 - t0) as u32;
+                let ctlr = self.pr("ctl", t0, 0, 4);
+                // attn_prefill_dpas is built for head_dim 256 (registers-only accumulators)
+                if self.dpas() && nh / nkv == 8 && hd == 256 {
+                    self.plaunch(
+                        "attn_prefill_dpas",
+                        &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
+                          self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::F32(scale), ctlr, Arg::U32(nh)],
+                        nkv * mm,
+                        16,
+                    )
+                } else {
+                    self.plaunch(
+                        "attn_decode_m",
+                        &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
+                          self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctlr, Arg::U32(nh)],
+                        nh * mm,
+                        256,
+                    )?;
+                    self.plaunch(
+                        "attn_pv_m",
+                        &[vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)),
+                          Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctlr, Arg::U32(nh)],
+                        nh * mm * hd / 64,
+                        64,
+                    )
+                }
+            };
+            match self.kv.as_ref() {
+                // CPU KV, verify rows (replayed or eager): one handoff through the persistent staging
+                Some(kv) if pers => {
+                    self.kv_handoff(l, crate::engine::Rows::Chunk(m))?;
+                    run_rows(0, m, Arg::Ptr(kv.sel2.ptr))?;
+                }
+                // CPU KV, eager chunk: the rows in groups whose selections fit the staging area, each group's attention
+                // run and waited for before the next group is gathered
+                Some(kv) if !self.recording.get() => {
+                    self.list.host_sync()?;
+                    let ss = self.ld("sel", 4) as usize * 4;
+                    self.kv_serve_groups(l, m, &mut |t0, t1| {
+                        run_rows(t0, t1, Arg::Ptr(unsafe { (kv.sel2.ptr as *const u8).add(t0 * ss) } as *const std::ffi::c_void))?;
+                        Ok(self.list.host_sync()?)
+                    })?;
+                }
+                // CPU KV, replayed verify: one handoff (<= 8 rows fit)
+                Some(kv) => {
+                    self.kv_handoff(l, crate::engine::Rows::Chunk(m))?;
+                    run_rows(0, m, Arg::Ptr(kv.sel2.ptr))?;
+                }
+                None => run_rows(0, m, self.pr("sel", 0, 0, 4))?,
             }
             return self.gemm_sk_vs(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m, self.split.as_ref().map_or(0.0, |s| s.out_frac)).map(|_| ());
         }
@@ -1598,6 +1944,18 @@ impl<'g> Engine<'g> {
         }
         let x = self.w.experts[l];
         let (gu, gus, dn, dns) = (Arg::Ptr(self.w.at(&x.gate_up)), Arg::Ptr(self.w.at(&x.gate_up_scale)), Arg::Ptr(self.w.at(&x.down)), Arg::Ptr(self.w.at(&x.down_scale)));
+        // MoE offload: the chunk's experts through the layer's expert table (eager chunks only; v1 has no verify)
+        let off = self.off.as_ref().filter(|o| l < o.nl);
+        if off.is_some() {
+            anyhow::ensure!(std::env::var("Q4_PF_MOE_TOK").map_or(true, |v| v != "1"), "Q4_PF_MOE_TOK=1 with the MoE offload");
+        }
+        let (gu, gus, dn, dns) = match off {
+            Some(o) => {
+                let t = Arg::Ptr(o.table(l));
+                (t, t, t, t)
+            }
+            None => (gu, gus, dn, dns),
+        };
         let wnext = match next {
             Some(q) => self.wp(&format!("{q}.hc_norm.weight"))?,
             None => Arg::Ptr(std::ptr::null()),
@@ -1624,6 +1982,29 @@ impl<'g> Engine<'g> {
                 self.plaunch("moe_group_off", &[self.pr("gcnt", 0, 0, 4), Arg::U32(nb), Arg::U32(ne), self.pr("eoff", 0, 0, 4)], 1, ne)?;
                 self.plaunch("moe_group_put", &[self.pr("ids", 0, 0, 4), Arg::U32(n), Arg::U32(ne), self.pr("gcnt", 0, 0, 4), self.pr("elist", 0, 0, 4)], nb, 256)?;
             }
+            if let Some(o) = off {
+                // the experts the rows' routing selected, resident before the expert kernels read the table: replayed
+                // (verify / batch) a handoff (a verify split point when that split exists), eager a host sync
+                let (b, stride) = &self.prefill.as_ref().unwrap().bufs["ids"];
+                let (ids, stride) = (b.ptr as *const u8, *stride);
+                if self.recording.get() {
+                    let hand = match self.vpoint(VJob::Offload { l, ids, stride, m, k: k as usize }) {
+                        Some(ev) => ev,
+                        None => (&o.ready[l], &o.done[l]),
+                    };
+                    self.x_ready(hand.0)?;
+                    self.target().wait_events(&[hand.1])?;
+                } else {
+                    self.list.host_sync()?;
+                    let all = unsafe { std::slice::from_raw_parts(ids, m * stride) };
+                    o.ensure_all(l, (0..m).flat_map(|t| (0..k as usize).map(move |j| u32::from_le_bytes(all[t * stride + 4 * j..t * stride + 4 * j + 4].try_into().unwrap()))))?;
+                    // the next layer of the group: its cold experts read while this layer runs (only when the chunk
+                    // uses most experts: a short prompt would read experts it never uses)
+                    if (l + 1) % o.prefill_group() != 0 && l + 1 < o.nt && m * k as usize >= 2 * ne as usize {
+                        o.prefetch_layer(l + 1, l);
+                    }
+                }
+            }
             let ldx = self.prefill.as_ref().unwrap().bufs["mixed"].1 / 2;
             if self.dpas() {
                 let n = m as u32 * k;
@@ -1639,7 +2020,7 @@ impl<'g> Engine<'g> {
                 if let ExpertFmt::Gptq4 { .. } = fmt {
                     // int4: gate||up rows (fp32, per-group scaled) -> SwiGLU -> down
                     self.plaunch(
-                        "moe_gu_dpas_i4",
+                        if off.is_some() { "moe_gu_dpas_i4_t" } else { "moe_gu_dpas_i4" },
                         &[gu, gus, self.pr("tiles", 0, 0, 16), self.pr("ntiles", 0, 0, 4), self.pr16("xs", 0), self.pr("guf", 0, 0, 4), Arg::U32(mi), Arg::U32(h)],
                         (2 * mi / 64) * maxt,
                         64,
@@ -1654,7 +2035,7 @@ impl<'g> Engine<'g> {
                 )?;
                 }
                 self.plaunch(
-                    match fmt { ExpertFmt::Gptq4 { .. } => "moe_down_dpas_i4", ExpertFmt::Bf16 => "moe_down_dpas_bf", _ if v3 => "moe_down_dpas3", _ => "moe_down_dpas" },
+                    match fmt { ExpertFmt::Gptq4 { .. } if off.is_some() => "moe_down_dpas_i4_t", ExpertFmt::Gptq4 { .. } => "moe_down_dpas_i4", ExpertFmt::Bf16 => "moe_down_dpas_bf", _ if v3 => "moe_down_dpas3", _ => "moe_down_dpas" },
                     &[dn, dns, self.pr("tiles", 0, 0, 16), self.pr("ntiles", 0, 0, 4), self.pr("elist", 0, 0, 4), self.pr16("hs", 0), self.pr("wts", 0, 0, 2), self.pr16("y", 0), Arg::U32(h), Arg::U32(mi)],
                     (h / 64) * maxt,
                     64,
@@ -1665,6 +2046,8 @@ impl<'g> Engine<'g> {
                     match (fmt, m > 4) {
                         (ExpertFmt::Mxfp8, false) => "moe_gate_up_g4",
                         (ExpertFmt::Mxfp8, true) => "moe_gate_up_g8",
+                        (ExpertFmt::Gptq4 { .. }, false) if off.is_some() => "moe_gate_up_g4_i4_t",
+                        (ExpertFmt::Gptq4 { .. }, true) if off.is_some() => "moe_gate_up_g8_i4_t",
                         (ExpertFmt::Gptq4 { .. }, false) => "moe_gate_up_g4_i4",
                         (ExpertFmt::Gptq4 { .. }, true) => "moe_gate_up_g8_i4",
                         (ExpertFmt::Bf16, false) => "moe_gate_up_g4_bf",
@@ -1678,6 +2061,8 @@ impl<'g> Engine<'g> {
                     match (fmt, m > 4) {
                         (ExpertFmt::Mxfp8, false) => "moe_down_g4",
                         (ExpertFmt::Mxfp8, true) => "moe_down_g8",
+                        (ExpertFmt::Gptq4 { .. }, false) if off.is_some() => "moe_down_g4_i4_t",
+                        (ExpertFmt::Gptq4 { .. }, true) if off.is_some() => "moe_down_g8_i4_t",
                         (ExpertFmt::Gptq4 { .. }, false) => "moe_down_g4_i4",
                         (ExpertFmt::Gptq4 { .. }, true) => "moe_down_g8_i4",
                         (ExpertFmt::Bf16, false) => "moe_down_g4_bf",
@@ -1844,18 +2229,88 @@ impl<'g> Engine<'g> {
     }
 }
 
-/// Mapped PLE table: row t's 16 table rows into the staging buffers (row t at t * 16 + h) and their ids.
-fn stage_ple_rows(pm: &crate::weights::PleMap, pf: &mut Prefill<'_>, t: usize, rows: &[u64; 16]) {
-    let d = pf.bufs["ple_stage"].0.ptr as *mut u8;
-    let sc = pf.bufs["ple_stage_s"].0.ptr as *mut u8;
-    for (h, &r) in rows.iter().enumerate() {
-        let k = t * 16 + h;
-        pm.copy_row(r, unsafe { d.add(k * pm.row_bytes) }, unsafe { sc.add(k * pm.scale_bytes) });
+/// Tokens per layer-grouped prefill (Q4_PF_GROUP_TOKENS, default 16384): longer prompts run as several such
+/// super-chunks, so the R / n saved between layer groups stay at most ~0.5 GB (32 KB per token).
+pub(super) fn grouped_cap() -> usize {
+    std::env::var("Q4_PF_GROUP_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384).max(1)
+}
+
+/// The PLE table rows of a prompt read on a background thread in chunk order (layer-grouped prefill).
+struct PleBg {
+    rows: Vec<u8>,
+    scales: Vec<u8>,
+    chunks: Vec<(usize, usize)>,
+    /// Chunks read so far.
+    done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleBg {
+    fn start(pm: &crate::weights::PleMap, rows: Vec<[u64; 16]>, chunks: Vec<(usize, usize)>) -> PleBg {
+        let n = rows.len();
+        let (rb, sb) = (pm.row_bytes, pm.scale_bytes);
+        let mut bg = PleBg { rows: vec![0u8; n * 16 * rb], scales: vec![0u8; (n * 16 * sb).max(1)], chunks, done: Default::default(), thread: None };
+        let (rp, sp) = (bg.rows.as_mut_ptr() as usize, bg.scales.as_mut_ptr() as usize);
+        // the table outlives the thread: PleBg joins it on drop, and the engine (owning the table) outlives PleBg
+        let pm: &'static crate::weights::PleMap = unsafe { &*(pm as *const crate::weights::PleMap) };
+        let (chunks, done) = (bg.chunks.clone(), bg.done.clone());
+        bg.thread = Some(std::thread::spawn(move || {
+            for (ci, &(s, e)) in chunks.iter().enumerate() {
+                let jobs: Vec<(u64, usize, usize)> = (s..e).flat_map(|t| (0..16).map(move |h| (t, h))).map(|(t, h)| (rows[t][h], rp + (t * 16 + h) * rb, sp + (t * 16 + h) * sb)).collect();
+                pm.copy_rows(&jobs);
+                done.store(ci + 1, std::sync::atomic::Ordering::Release);
+            }
+        }));
+        bg
     }
+
+    /// Waits for chunk `ci`'s rows and stages them as stage_ple_rows does.
+    fn stage(&self, ci: usize, pm: &crate::weights::PleMap, pf: &mut Prefill<'_>) -> Result<()> {
+        while self.done.load(std::sync::atomic::Ordering::Acquire) <= ci {
+            anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "PLE row reads failed");
+            std::thread::yield_now();
+        }
+        let (s, e) = self.chunks[ci];
+        let (rb, sb) = (pm.row_bytes, pm.scale_bytes);
+        let d = pf.bufs["ple_stage"].0.ptr as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(self.rows.as_ptr().add(s * 16 * rb), d, (e - s) * 16 * rb) };
+        if sb > 0 {
+            let d = pf.bufs["ple_stage_s"].0.ptr as *mut u8;
+            unsafe { std::ptr::copy_nonoverlapping(self.scales.as_ptr().add(s * 16 * sb), d, (e - s) * 16 * sb) };
+        }
+        let (b, stride) = pf.bufs.get_mut("ple_ids").unwrap();
+        let x = b.as_slice_mut::<u64>();
+        for t in 0..e - s {
+            let o = t * *stride / 8;
+            for h in 0..16 {
+                x[o + h] = (t * 16 + h) as u64;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PleBg {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Mapped PLE table: row t's 16 table rows into the staging buffers (row t at t * 16 + h) and their ids.
+fn stage_ple_rows(pm: &crate::weights::PleMap, pf: &mut Prefill<'_>, rows: &[(usize, [u64; 16])]) {
+    let d = pf.bufs["ple_stage"].0.ptr as usize;
+    let sc = pf.bufs["ple_stage_s"].0.ptr as usize;
+    let jobs: Vec<(u64, usize, usize)> =
+        rows.iter().flat_map(|(t, rs)| rs.iter().enumerate().map(move |(h, &r)| (r, d + (t * 16 + h) * pm.row_bytes, sc + (t * 16 + h) * pm.scale_bytes))).collect();
+    pm.copy_rows(&jobs);
     let (b, stride) = pf.bufs.get_mut("ple_ids").unwrap();
     let x = b.as_slice_mut::<u64>();
-    let o = t * *stride / 8;
-    for h in 0..16 {
-        x[o + h] = (t * 16 + h) as u64;
+    for (t, _) in rows {
+        let o = t * *stride / 8;
+        for h in 0..16 {
+            x[o + h] = (t * 16 + h) as u64;
+        }
     }
 }

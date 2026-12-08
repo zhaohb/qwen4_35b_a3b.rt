@@ -63,7 +63,15 @@ pub struct Weights<'g> {
     /// The PLE n-gram table left in the checkpoint files, mapped read-only (default; Q4_PLE_MMAP=0 loads it into
     /// the arena): the rows a step uses are copied by the CPU into a small staging buffer.
     pub ple_map: Option<PleMap>,
+    /// Q4_OFFLOAD=1: the int4 routed experts are in the expert file, not in the arena.
+    pub offload: Option<crate::offload::OffloadSrc>,
+    /// Tensors kept in process memory instead of the GPU-visible arena (with the offload: the token embedding, of
+    /// which a step needs a few rows, and the BF16 lm_head, read once to build the int8 head).
+    pub cpu: HashMap<String, Vec<u8>>,
 }
+
+/// The tensors [`Weights::cpu`] holds with the MoE offload.
+pub const CPU_SIDE: [&str; 2] = ["model.language_model.embed_tokens.weight", "lm_head.weight"];
 
 /// The PLE n-gram table mapped from the checkpoint files (21 GB FP8 / 41 GB BF16 that a step reads 16 rows of
 /// per token): row r is row r % rows_per of shard r / rows_per; FP8 rows have their E8M0 scales beside.
@@ -72,12 +80,24 @@ pub struct PleMap {
     /// Bytes of a row (width x 1 or 2) and of its scales (width / 32, 0 for BF16).
     pub row_bytes: usize,
     pub scale_bytes: usize,
+    #[cfg_attr(not(unix), allow(dead_code))]
     data: Vec<*const u8>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     scale: Vec<*const u8>,
-    maps: Vec<(*mut libc::c_void, usize)>,
+    maps: Vec<(*mut std::ffi::c_void, usize)>,
     /// The table's (file, offset, bytes) ranges, for the page-cache prefetch.
     ranges: Vec<(std::path::PathBuf, u64, u64)>,
+    /// Windows (no mapping): per part the (file, offset) of its rows and scales, read unbuffered.
+    #[cfg(not(unix))]
+    rd: Vec<(usize, u64, u64)>,
+    /// Per file, one handle per reader thread (reads on one synchronous handle are serialized).
+    #[cfg(not(unix))]
+    files: Vec<Vec<std::fs::File>>,
 }
+
+/// Reader threads of [`PleMap::copy_rows`] on Windows (unbuffered 4-8 KiB reads want a deep queue).
+#[cfg(not(unix))]
+const PLE_READERS: usize = 32;
 
 unsafe impl Send for PleMap {}
 unsafe impl Sync for PleMap {}
@@ -86,6 +106,16 @@ impl PleMap {
     /// Copies table row `r` (and its scales) to `dst` (and `dst_scale`).
     pub fn copy_row(&self, r: u64, dst: *mut u8, dst_scale: *mut u8) {
         let (s, l) = ((r / self.rows_per) as usize, (r % self.rows_per) as usize);
+        #[cfg(not(unix))]
+        {
+            let (f, d, sc) = self.rd[s];
+            self.read_unbuffered(f, 0, d + (l * self.row_bytes) as u64, dst, self.row_bytes);
+            if self.scale_bytes > 0 {
+                self.read_unbuffered(f, 0, sc + (l * self.scale_bytes) as u64, dst_scale, self.scale_bytes);
+            }
+            return;
+        }
+        #[cfg(unix)]
         unsafe {
             std::ptr::copy_nonoverlapping(self.data[s].add(l * self.row_bytes), dst, self.row_bytes);
             if self.scale_bytes > 0 {
@@ -95,7 +125,56 @@ impl PleMap {
     }
 }
 
+#[cfg(not(unix))]
 impl PleMap {
+    /// `n` bytes at `off` of file `f` into `dst` through a sector-aligned window (unbuffered: no page cache), on
+    /// the handle of reader `rd`.
+    fn read_unbuffered(&self, f: usize, rd: usize, off: u64, dst: *mut u8, n: usize) {
+        #[repr(C, align(4096))]
+        struct Win([u8; 8192]);
+        thread_local!(static WIN: std::cell::RefCell<Box<Win>> = std::cell::RefCell::new(Box::new(Win([0; 8192]))));
+        let a = off & !4095;
+        let len = ((off + n as u64).div_ceil(4096) * 4096 - a) as usize;
+        WIN.with(|w| {
+            let mut w = w.borrow_mut();
+            let buf = &mut w.0[..len];
+            if let Err(e) = loader::read_exact_at(&self.files[f][rd], buf, a) {
+                // the row cannot be fetched: fail loudly rather than run on stale rows
+                panic!("PLE row read at {off}: {e}");
+            }
+            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr().add((off - a) as usize), dst, n) };
+        });
+    }
+}
+
+impl PleMap {
+    /// Copies the rows of `jobs` (row, destination, scale destination); on Windows on PLE_READERS threads for a
+    /// chunk's rows (16 per token).
+    pub fn copy_rows(&self, jobs: &[(u64, usize, usize)]) {
+        #[cfg(not(unix))]
+        if jobs.len() >= 64 {
+            let per = jobs.len().div_ceil(PLE_READERS);
+            std::thread::scope(|sc| {
+                for (rd, part) in jobs.chunks(per).enumerate() {
+                    sc.spawn(move || {
+                        for &(r, d, s) in part {
+                            let (p, l) = ((r / self.rows_per) as usize, (r % self.rows_per) as usize);
+                            let (f, off, soff) = self.rd[p];
+                            self.read_unbuffered(f, rd, off + (l * self.row_bytes) as u64, d as *mut u8, self.row_bytes);
+                            if self.scale_bytes > 0 {
+                                self.read_unbuffered(f, rd, soff + (l * self.scale_bytes) as u64, s as *mut u8, self.scale_bytes);
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        for &(r, d, s) in jobs {
+            self.copy_row(r, d as *mut u8, s as *mut u8);
+        }
+    }
+
     /// Reads the table into the page cache on a background thread (pread in 8 MB steps; posix_fadvise WILLNEED
     /// returned at once and cached nothing on the test machine): the pages are not locked or mapped, so the kernel can still
     /// reclaim them, but requests after a start do not wait on the disk for their rows (cold: int4 decode 45.8 vs
@@ -103,7 +182,6 @@ impl PleMap {
     pub fn prefetch(&self) {
         let ranges = self.ranges.clone();
         std::thread::spawn(move || {
-            use std::os::unix::fs::FileExt;
             let mut buf = vec![0u8; 8 << 20];
             let t0 = std::time::Instant::now();
             let mut total = 0u64;
@@ -112,7 +190,7 @@ impl PleMap {
                 let mut o = off;
                 while o < off + len {
                     let n = (buf.len() as u64).min(off + len - o) as usize;
-                    if f.read_exact_at(&mut buf[..n], o).is_err() {
+                    if loader::read_exact_at(&f, &mut buf[..n], o).is_err() {
                         break;
                     }
                     o += n as u64;
@@ -127,13 +205,17 @@ impl PleMap {
 impl Drop for PleMap {
     fn drop(&mut self) {
         for &(p, n) in &self.maps {
+            #[cfg(unix)]
             unsafe { libc::munmap(p, n) };
+            #[cfg(not(unix))]
+            let _ = (p, n);
         }
     }
 }
 
 /// Maps checkpoint shard files read-only (random access: no read-ahead), once each.
-fn map_shard(ck: &Checkpoint, shard: usize, maps: &mut Vec<(usize, *mut libc::c_void, usize)>) -> Result<*const u8> {
+#[cfg(unix)]
+fn map_shard(ck: &Checkpoint, shard: usize, maps: &mut Vec<(usize, *mut std::ffi::c_void, usize)>) -> Result<*const u8> {
     if let Some(m) = maps.iter().find(|m| m.0 == shard) {
         return Ok(m.1 as *const u8);
     }
@@ -147,6 +229,13 @@ fn map_shard(ck: &Checkpoint, shard: usize, maps: &mut Vec<(usize, *mut libc::c_
     Ok(p as *const u8)
 }
 
+/// Windows: no mapping (it would fill the shared memory with page cache); PleMap reads the rows unbuffered
+///, so the base is null and only the tensor offsets matter.
+#[cfg(not(unix))]
+fn map_shard(_ck: &Checkpoint, _shard: usize, _maps: &mut Vec<(usize, *mut std::ffi::c_void, usize)>) -> Result<*const u8> {
+    Ok(std::ptr::null())
+}
+
 /// int8 lm_head: per-row symmetric int8 (round half to even, clamp to [-127, 127]) with an fp32 scale =
 /// max|w| / 127 per row, quantised on the CPU at load (user-approved; arc-server's serving default).
 pub struct HeadI8<'g> {
@@ -158,8 +247,11 @@ pub struct HeadI8<'g> {
 
 impl<'g> HeadI8<'g> {
     pub fn quantize(gpu: &'g Gpu, w: &Weights<'_>, name: &str, rows: usize, k: usize) -> Result<HeadI8<'g>> {
-        let s = w.dense.get(name).with_context(|| name.to_string())?;
-        let src = w.bytes(s);
+        let src = match w.cpu.get(name) {
+            Some(v) => v.as_slice(),
+            None => w.bytes(w.dense.get(name).with_context(|| name.to_string())?),
+        };
+        anyhow::ensure!(src.len() == rows * k * 2, "{name}: {} bytes for [{rows}][{k}] bf16", src.len());
         let mut q = gpu.alloc(MemKind::Host, rows * k, 1 << 21)?;
         let mut scale = gpu.alloc(MemKind::Host, rows * 4, 4096)?;
         let qs = q.as_slice_mut::<i8>();
@@ -251,12 +343,18 @@ impl<'g> Weights<'g> {
         let mut plan = Plan { next: 0, copies: vec![] };
         // Dense: everything of the text model that is not a routed expert or the n-gram table.
         let mut dense = HashMap::new();
-        // the vision tower (P7) unless Q4_VISION=0
-        let vision = std::env::var("Q4_VISION").map_or(true, |v| v != "0");
+        // MoE offload: int4 experts in the expert file, CPU_SIDE tensors in process memory
+        let offload_on = std::env::var("Q4_OFFLOAD").is_ok_and(|v| v == "1");
+        // the vision tower (P7) unless Q4_VISION=0 (with the offload only when asked for: Q4_VISION=1), and the MTP
+        // layer (P8) unless Q4_MTP=0
+        let vision = std::env::var("Q4_VISION").map_or(!offload_on, |v| v != "0");
+        let mtp = std::env::var("Q4_MTP").map_or(true, |v| v != "0");
         let mut names: Vec<&String> = ck
             .tensors
             .keys()
             .filter(|n| vision || !n.starts_with("model.visual"))
+            .filter(|n| mtp || !n.starts_with("mtp."))
+            .filter(|n| !(offload_on && CPU_SIDE.contains(&n.as_str())))
             .filter(|n| !n.contains(".mlp.experts.") && !n.contains("ngram_embedding.shard_"))
             .collect();
         names.sort();
@@ -264,7 +362,7 @@ impl<'g> Weights<'g> {
         // the group computes all of them (zero-cost concatenation along N).
         let mut groups = HashMap::new();
         // The MTP layer (P8) has an attention layer's tensors under `mtp.layers.0`: it is grouped like one.
-        let has_mtp = ck.tensors.contains_key("mtp.fc_embedding.weight");
+        let has_mtp = mtp && ck.tensors.contains_key("mtp.fc_embedding.weight");
         let mut layer_list: Vec<(String, model::LayerKind)> = m.layers.iter().enumerate().map(|(l, k)| (format!("{lm}.layers.{l}"), *k)).collect();
         if has_mtp {
             layer_list.push(("mtp.layers.0".to_string(), model::LayerKind::Attn));
@@ -330,6 +428,8 @@ impl<'g> Weights<'g> {
         let (ne, mi, h) = (c.num_experts as u64, c.moe_intermediate_size as u64, c.hidden_size as u64);
         let mut experts = vec![];
         let nexp = m.layers.len() + has_mtp as usize;
+        let mut off_bases = vec![];
+        let mut off_group: Option<u32> = None;
         for l in 0..nexp {
             let base = if l < m.layers.len() { format!("{lm}.layers.{l}.mlp.experts") } else { "mtp.layers.0.mlp.experts".to_string() };
             let fmt = if ck.tensors.contains_key(&format!("{base}.0.gate_proj.weight_scale")) {
@@ -341,8 +441,9 @@ impl<'g> Weights<'g> {
             };
             match fmt {
                 ExpertFmt::Gptq4 { group } => {
-                    if group != 128 {
-                        bail!("{base}: GPTQ group {group} (the kernels take 128)");
+                    // the offload's expert-table kernels also take group 32
+                    if group != 128 && !(offload_on && group == 32) {
+                        bail!("{base}: GPTQ group {group} (the kernels take 128; 32 with Q4_OFFLOAD=1)");
                     }
                     let g = group as u64;
                     // symmetric GPTQ v1: every stored zero 7 (+1 = 8); checked on expert 0's gate and down
@@ -353,6 +454,26 @@ impl<'g> Weights<'g> {
                         if b.iter().any(|&x| x != 0x77) {
                             bail!("{base}: GPTQ zeros other than 8 are not supported");
                         }
+                    }
+                    if offload_on {
+                        if off_bases.len() != l || off_group.is_some_and(|g| g != group) {
+                            bail!("Q4_OFFLOAD: layer {l}: int4 group {group}, earlier layers differ");
+                        }
+                        off_group = Some(group);
+                        // desc_act checkpoints (a permuted g_idx) are not supported: expert 0's must be k / group
+                        for t in ["gate_proj", "down_proj"] {
+                            if let Ok(gi) = ck.get(&format!("{base}.0.{t}.g_idx")) {
+                                let mut b = vec![0u8; gi.nbytes as usize];
+                                ck.read(gi, &mut b)?;
+                                if b.chunks(4).enumerate().any(|(k, v)| i32::from_le_bytes(v.try_into().unwrap()) as u64 != k as u64 / g) {
+                                    bail!("{base}: GPTQ g_idx other than k / group (desc_act) is not supported");
+                                }
+                            }
+                        }
+                        off_bases.push(base);
+                        let none = Span { offset: 0, bytes: 0 };
+                        experts.push(ExpertLayer { fmt, gate_up: none, gate_up_scale: none, down: none, down_scale: none });
+                        continue;
                     }
                     let gu = plan.reserve(ne * 2 * mi * h / 2);
                     let gus = plan.reserve(ne * 2 * mi * (h / g) * 2);
@@ -438,6 +559,27 @@ impl<'g> Weights<'g> {
                     ranges.push((ck.shards[sc.shard].clone(), sc.offset, sc.nbytes));
                 }
             }
+            #[cfg(not(unix))]
+            let (rd, files) = {
+                let mut files: Vec<(usize, Vec<std::fs::File>)> = vec![];
+                let mut rd = vec![];
+                for s in 0..parts {
+                    let w = ck.get(&format!("{pl}.shard_{s}.weight"))?;
+                    let sc = if ngram_bf16 { 0 } else { ck.get(&format!("{pl}.shard_{s}.weight_scale"))?.offset };
+                    if !ngram_bf16 && ck.get(&format!("{pl}.shard_{s}.weight_scale"))?.shard != w.shard {
+                        bail!("n-gram shard {s}: rows and scales in different files");
+                    }
+                    let fi = match files.iter().position(|f| f.0 == w.shard) {
+                        Some(i) => i,
+                        None => {
+                            files.push((w.shard, (0..PLE_READERS).map(|_| crate::offload::open_unbuffered(&ck.shards[w.shard])).collect::<Result<Vec<_>>>()?));
+                            files.len() - 1
+                        }
+                    };
+                    rd.push((fi, w.offset, sc));
+                }
+                (rd, files.into_iter().map(|f| f.1).collect())
+            };
             ple_map = Some(PleMap {
                 rows_per,
                 row_bytes: (width * eb) as usize,
@@ -446,6 +588,10 @@ impl<'g> Weights<'g> {
                 scale,
                 maps: maps.into_iter().map(|m| (m.1, m.2)).collect(),
                 ranges,
+                #[cfg(not(unix))]
+                rd,
+                #[cfg(not(unix))]
+                files,
             });
         }
         let ngram = if mapped { Span { offset: 0, bytes: 0 } } else { plan.reserve(ngram_rows * width * eb) };
@@ -461,6 +607,35 @@ impl<'g> Weights<'g> {
             }
         }
 
+        // the MTP layer's int4 experts are in the expert file whether or not the MTP layer is loaded (one file)
+        let mtp_base = "mtp.layers.0.mlp.experts";
+        if offload_on && off_bases.len() == m.layers.len() {
+            if let Some(sc) = ck.tensors.get(&format!("{mtp_base}.0.gate_proj.scales")) {
+                if off_group == Some((h / sc.shape[0]) as u32) && ck.tensors.contains_key(&format!("{mtp_base}.0.gate_proj.qweight")) {
+                    off_bases.push(mtp_base.to_string());
+                }
+            }
+        }
+        let offload = if off_bases.is_empty() {
+            None
+        } else {
+            if off_bases.len() < m.layers.len() {
+                bail!("Q4_OFFLOAD: only {} of {} layers have int4 experts", off_bases.len(), m.layers.len());
+            }
+            let path = std::env::var("Q4_EXPERT_FILE").map_or_else(|_| ck.dir.join("q4rt_experts_int4.bin"), std::path::PathBuf::from);
+            let g = off_group.unwrap() as usize;
+            let sums = crate::offload::expert_file(ck, &path, &off_bases, ne as usize, h as usize, mi as usize, g)?;
+            let rec = crate::offload::rec_bytes(h as usize, mi as usize, g);
+            Some(crate::offload::OffloadSrc { path, nl: off_bases.len(), nt: m.layers.len(), ne: ne as usize, group: g, rec, sums: std::sync::Arc::new(sums) })
+        };
+        let mut cpu = HashMap::new();
+        for n in CPU_SIDE.iter().filter(|_| offload_on) {
+            if let Some(t) = ck.tensors.get(*n) {
+                let mut v = vec![0u8; t.nbytes as usize];
+                ck.read(t, &mut v)?;
+                cpu.insert(n.to_string(), v);
+            }
+        }
         let total = plan.next;
         wait_for_memory(total)?;
         let t0 = Instant::now();
@@ -490,11 +665,11 @@ impl<'g> Weights<'g> {
             // only this tensor's pages: a mapped PLE table in the same file keeps its page cache
             ck.drop_range(t);
         }
-        if let Some(pm) = ple_map.as_ref().filter(|_| std::env::var("Q4_PLE_PREFETCH").map_or(true, |v| v != "0")) {
+        if let Some(pm) = ple_map.as_ref().filter(|_| cfg!(unix) && std::env::var("Q4_PLE_PREFETCH").map_or(true, |v| v != "0")) {
             pm.prefetch();
         }
         let stats = LoadStats { bytes: plan.copies.iter().map(|(t, _, _)| t.nbytes).sum(), seconds: t0.elapsed().as_secs_f64() };
-        Ok((Weights { arena, dense, groups, experts, ngram, ngram_scale, ngram_rows, ngram_bf16, ple_map }, stats))
+        Ok((Weights { arena, dense, groups, experts, ngram, ngram_scale, ngram_rows, ngram_bf16, ple_map, offload, cpu }, stats))
     }
 
     /// Device address of a dense tensor.

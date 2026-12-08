@@ -9,9 +9,32 @@ pub mod expect;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+
+/// Reads exactly `buf.len()` bytes at `off` (pread on unix, seek_read on Windows; neither moves a shared cursor
+/// that matters here).
+pub fn read_exact_at(f: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        f.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let n = f.seek_read(&mut buf[done..], off + done as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DType {
@@ -70,13 +93,13 @@ const MAX_HEADER: u64 = 100 << 20;
 fn read_header(path: &Path, shard: usize, file: &File, out: &mut HashMap<String, TensorInfo>) -> Result<()> {
     let flen = file.metadata()?.len();
     let mut lenb = [0u8; 8];
-    file.read_exact_at(&mut lenb, 0).with_context(|| format!("{}: header length", path.display()))?;
+    read_exact_at(file, &mut lenb, 0).with_context(|| format!("{}: header length", path.display()))?;
     let hlen = u64::from_le_bytes(lenb);
     if hlen > MAX_HEADER || hlen.checked_add(8).is_none_or(|e| e > flen) {
         bail!("{}: header length {hlen} out of bounds (file {flen})", path.display());
     }
     let mut hb = vec![0u8; hlen as usize];
-    file.read_exact_at(&mut hb, 8)?;
+    read_exact_at(file, &mut hb, 8)?;
     let h: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(&hb).with_context(|| format!("{}: header JSON", path.display()))?;
     let base = 8 + hlen;
@@ -152,16 +175,21 @@ impl Checkpoint {
         if dst.len() as u64 != t.nbytes {
             bail!("{}: destination {} bytes, tensor {}", t.name, dst.len(), t.nbytes);
         }
-        self.files[t.shard].read_exact_at(dst, t.offset).with_context(|| format!("read {}", t.name))
+        read_exact_at(&self.files[t.shard], dst, t.offset).with_context(|| format!("read {}", t.name))
     }
 
     /// Drops the page cache of one shard (after its bytes are on the GPU).
     /// Drops the page cache of one tensor's bytes (the rest of its file, e.g. a mapped table, stays cached).
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn drop_range(&self, t: &TensorInfo) {
+        // Windows: no page-cache hint; the offload loader reads unbuffered instead
+        #[cfg(unix)]
         unsafe { libc::posix_fadvise(self.files[t.shard].as_raw_fd(), t.offset as libc::off_t, t.nbytes as libc::off_t, libc::POSIX_FADV_DONTNEED) };
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn drop_cache(&self, shard: usize) {
+        #[cfg(unix)]
         unsafe { libc::posix_fadvise(self.files[shard].as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
     }
 

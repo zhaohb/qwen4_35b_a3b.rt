@@ -118,6 +118,8 @@ struct App {
     /// Scheduler state for GET /v1/metrics (written by the engine thread).
     metrics: std::sync::Mutex<Metrics>,
     started: std::time::Instant,
+    /// MoE offload statistics published by the engine (set once the engine is up; None without the offload).
+    offload: std::sync::Mutex<Option<Arc<std::sync::Mutex<runtime::offload::Snapshot>>>>,
 }
 
 /// Live scheduler state (GET /v1/metrics).
@@ -214,6 +216,11 @@ fn engine_thread(o: ServeOpts, rx: std::sync::mpsc::Receiver<Job>, ready: Arc<Ap
     if o.slots > 1 {
         anyhow::ensure!(chunk > 1, "--slots needs chunked prefill");
         eng.enable_verify(7)?;
+    }
+    // MoE offload: T0 into what is left after the other buffers, room kept for the prefix checkpoints
+    eng.offload_prepare(true)?;
+    *ready.offload.lock().unwrap() = eng.offload_monitor();
+    if o.slots > 1 {
         ready.ready.store(true, Ordering::Release);
         eprintln!("ready: prefill chunk {chunk}, MTP k={}, {} sequence slots of {} positions", o.mtp, o.slots, o.max_ctx);
         return run_slots(&mut eng, rx, &o, &ready);
@@ -1297,7 +1304,37 @@ async fn metrics(State(app): State<Arc<App>>) -> Json<Value> {
         "tok_s": if ms > 0.0 { (toks as f64 / ms * 1e4).round() / 10.0 } else { 0.0 },
         "requests_total": m.requests_total, "tokens_total": m.tokens_total,
         "uptime_s": app.started.elapsed().as_secs(), "model": app.name,
+        "offload": offload_summary(&app),
     }))
+}
+
+/// MoE offload totals for /v1/metrics (cumulative counts: a monitor derives rates from two samples); null without it.
+fn offload_summary(app: &App) -> Value {
+    let Some(h) = app.offload.lock().unwrap().clone() else { return Value::Null };
+    let s = h.lock().unwrap();
+    let gb = |b: u64| (b as f64 / 1e7).round() / 100.0;
+    json!({
+        "uses": {"t0": s.stats.t0, "t1": s.stats.t1, "prefetched": s.stats.pf_hit, "disk": s.stats.miss},
+        "prefetch_reads": s.stats.prefetched, "stall_s": (s.stats.stall_s * 1e3).round() / 1e3,
+        "layers": s.layers, "experts": s.experts, "t0_per_layer": s.t0_per_layer, "heat_ranked": s.heat_ranked,
+        "t1_slots": s.t1_slots, "t1_used": s.t1_used,
+        "t0_gb": gb(s.t0_bytes), "t1_gb": gb(s.t1_bytes), "budget_gb": gb(s.budget), "allocated_gb": gb(s.allocated),
+    })
+}
+
+/// GET /v1/metrics/experts: per layer the uses of every expert since the start and where it is now (0 T0 on the GPU
+/// side, 1 T1 cache, 2 disk), and the layer's uses by tier [t0, t1, prefetched, disk].
+async fn metrics_experts(State(app): State<Arc<App>>) -> Response {
+    let Some(h) = app.offload.lock().unwrap().clone() else { return err(StatusCode::NOT_FOUND, "the MoE offload is off") };
+    let s = h.lock().unwrap().clone();
+    let ne = s.experts.max(1);
+    Json(json!({
+        "layers": s.layers, "experts": s.experts,
+        "counts": s.counts.chunks(ne).collect::<Vec<_>>(),
+        "tiers": s.tiers.chunks(ne).collect::<Vec<_>>(),
+        "layer_uses": s.layer_stats,
+    }))
+    .into_response()
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
@@ -1333,6 +1370,10 @@ async fn tokenize(State(app): State<Arc<App>>, Json(b): Json<Value>) -> Response
 }
 
 pub fn serve(mut o: ServeOpts) -> Result<()> {
+    if std::env::var("Q4_OFFLOAD").is_ok_and(|v| v == "1") {
+        // chunks over 1024 tokens do not fit a 16.5 GiB GPU budget next to T0
+        o.prefill = o.prefill.min(1024);
+    }
     if o.slots > 1 {
         // per-slot context from the KV pool (8 GB for checkpoints over 64 GB, else 12 GB, or --kv-pool-gb)
         let m = model::ModelDesc::load(&o.model)?;
@@ -1359,6 +1400,7 @@ pub fn serve(mut o: ServeOpts) -> Result<()> {
         pending: std::sync::atomic::AtomicUsize::new(0),
         metrics: std::sync::Mutex::new(Metrics { slots: o.slots.max(1), ..Default::default() }),
         started: std::time::Instant::now(),
+        offload: Default::default(),
     });
     let addr = format!("{}:{}", o.host, o.port);
     let app_e = app.clone();
@@ -1376,6 +1418,7 @@ pub fn serve(mut o: ServeOpts) -> Result<()> {
             .route("/v1/messages", post(anthropic::messages))
             .route("/v1/models", get(models))
             .route("/v1/metrics", get(metrics))
+            .route("/v1/metrics/experts", get(metrics_experts))
             .route("/health", get(health))
             .route("/tokenize", post(tokenize))
             .route("/detokenize", post(detokenize))

@@ -40,7 +40,14 @@ pub fn run(which: &str, alloc_gib: f64) -> Result<()> {
     if all || which == "dpas" {
         dpas(&gpu)?;
     }
-    if !all && !["info", "gap", "bw", "fence", "alloc", "gemv", "moe", "dpas"].contains(&which) {
+    // offload / Windows probes; not part of "all"
+    match which {
+        "handoff" => crate::probe2::handoff(&gpu)?,
+        "tdr" => crate::probe2::tdr(&gpu)?,
+        "sweep" => crate::probe2::sweep(&gpu)?,
+        _ => {}
+    }
+    if !all && !["info", "gap", "bw", "fence", "alloc", "gemv", "moe", "dpas", "handoff", "tdr", "sweep"].contains(&which) {
         bail!("unknown probe {which}");
     }
     Ok(())

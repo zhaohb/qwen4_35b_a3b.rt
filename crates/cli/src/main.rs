@@ -1,4 +1,5 @@
 mod probe;
+mod probe2;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -153,7 +154,13 @@ enum Cmd {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Probe { which, alloc_gib, src } => {
-            if which == "bw-data" { probe::bw_data(&src) } else { probe::run(&which, alloc_gib) }
+            if which == "bw-data" {
+                probe::bw_data(&src)
+            } else if which == "dio" {
+                probe2::dio(&ze::Gpu::open()?, &src)
+            } else {
+                probe::run(&which, alloc_gib)
+            }
         }
         Cmd::Inspect { model } => inspect(&model),
         Cmd::TokEncode { model, corpus, allow_special } => tok_encode(&model, &corpus, allow_special),
@@ -411,6 +418,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
         let ns = prompts.len();
         anyhow::ensure!(ns >= 1 && ns <= eng.nseq && ns <= 8, "{ns} prompts for {} slots (Q4_SEQS)", eng.nseq);
         eng.enable_verify(7)?;
+        eng.offload_prepare(false)?; // MoE offload: T0 into what the buffers above leave
         let mut outs: Vec<Vec<u32>> = vec![];
         let t0 = std::time::Instant::now();
         for (i, text) in prompts.iter().enumerate() {
@@ -467,6 +475,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             // prompt-lookup drafts may run up to 3 drafts (the <= 4 row verify kernels)
             let vkmax = mtp_k.max(if std::env::var("Q4_LOOKUP").map_or(true, |v| v != "0") { runtime::engine::lookup_k() } else { 0 });
             eng.enable_verify(vkmax)?;
+            eng.offload_prepare(false)?;
             // prompt token by token with an MTP step after each (fills the MTP layer's KV); batched later
             let t0 = std::time::Instant::now();
             let mut cur = 0;
@@ -615,6 +624,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             eprintln!("MTP acceptance (k=1): {hit}/{tot} = {:.3}; {:.1} ms per target+MTP step", hit as f64 / tot.max(1) as f64, t1.elapsed().as_secs_f64() * 1e3 / tot.max(1) as f64);
             return Ok(());
         }
+        eng.offload_prepare(false)?;
         let t0 = std::time::Instant::now();
         let mut next = 0;
         if prefill > 0 {
@@ -655,6 +665,22 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
         let dec = t1.elapsed().as_secs_f64();
         println!("{}", tok.decode(&out));
         eprintln!("prompt {} tokens {:.2} s ({:.1} ms/token eager), generated {} tokens {:.1} ms/token", ids.len(), pre, pre * 1e3 / ids.len() as f64, out.len(), dec * 1e3 / (out.len().max(2) - 1) as f64);
+        if let Some(s) = eng.offload_stats() {
+            let all = (s.t0 + s.t1 + s.pf_hit + s.miss).max(1) as f64;
+            let pc = |v: u64| 100.0 * v as f64 / all;
+            eprintln!(
+                "offload: expert uses T0 {:.1}%, T1 {:.1}%, prefetched {:.1}%, read at the handoff {:.1}% ({:.1} per token); {} prefetch reads ({:.0}% used); {:.2} s waiting for reads",
+                pc(s.t0), pc(s.t1), pc(s.pf_hit), pc(s.miss), s.miss as f64 / (ids.len() + out.len()) as f64, s.prefetched, 100.0 * s.pf_hit as f64 / s.prefetched.max(1) as f64, s.stall_s
+            );
+            if let Ok(p) = std::env::var("Q4_EXPERT_HEAT_OUT") {
+                eng.offload_save_heat(Some(std::path::Path::new(&p)))?;
+            }
+            if let Some((copied, written, hand)) = eng.kv_cpu_stats() {
+                let toks = (ids.len() + out.len()) as f64;
+                eprintln!("KV in CPU memory: {copied} rows copied into staging ({:.0} per token), {written} written back, {hand} handoffs", copied as f64 / toks);
+            }
+            eprintln!("GPU-visible allocations: {:.2} GB now, {:.2} GB peak (device reports {:.2} GB)", gpu.allocated() as f64 / 1e9, gpu.peak_allocated() as f64 / 1e9, gpu.info.global_mem as f64 / 1e9);
+        }
         for (k, n, wait_us, cpu_us, gbs) in eng.split_stats() {
             eprintln!("split {k:<10} {:>5} points/step  wait-for-x {wait_us:>7.1} us  cpu {cpu_us:>7.1} us  {gbs:>5.1} GB/s", n / (out.len() as u64 - 1).max(1));
         }
