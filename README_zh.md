@@ -10,6 +10,10 @@
 - **CPU 分担：** CPU 计算一部分权重行，用来补 GPU 读带宽的不足。
 - **服务：** 对外提供 OpenAI / Anthropic 兼容的 HTTP 服务，支持工具调用、思考内容、图像输入、MTP 投机解码、prefix cache，以及 8 路连续批处理。
 
+![Q4RT Studio 在 Windows 11 上运行 qwen4_35b_a3b.rt](assets/qwen4_35b_a3b_rust.gif)
+
+*Q4RT Studio 在 Windows 11 笔记本（Arc B390，int4 + MoE offload）上运行 qwen4_35b_a3b.rt。*
+
 支持两种 checkpoint：
 
 | 模型 | 量化 | 说明 |
@@ -129,6 +133,7 @@ qwen4_35b_a3b.rt/
 │   ├── mtp/  vision/           MTP 头和视觉塔
 │   ├── include/                公共头文件
 │   └── probe/                  硬件探针（q4rt probe）
+├── assets/                     README 用到的图片
 ├── golden/                     transformers 参考输出，用于精度回归
 ├── tests/p5/                   服务端测试：OpenAI / Anthropic API、批处理、agent 循环、压力、视觉
 ├── tools/

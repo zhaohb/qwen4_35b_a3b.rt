@@ -10,6 +10,10 @@ English | [中文](README_zh.md)
 - **CPU assist:** the CPU computes part of the weight rows to add bandwidth on top of the GPU's read path.
 - **Serving:** an OpenAI / Anthropic compatible HTTP server with tool calls, reasoning content, image input, MTP speculative decoding, prefix cache and 8-way continuous batching.
 
+![Q4RT Studio with qwen4_35b_a3b.rt on Windows 11](assets/qwen4_35b_a3b_rust.gif)
+
+*Q4RT Studio with qwen4_35b_a3b.rt on a Windows 11 laptop (Arc B390, int4 with MoE offload).*
+
 Two checkpoints are supported:
 
 | Model | Quantization | Notes |
@@ -130,6 +134,7 @@ qwen4_35b_a3b.rt/
 │   ├── mtp/  vision/           MTP head and vision tower
 │   ├── include/                shared helpers
 │   └── probe/                  hardware probes (q4rt probe)
+├── assets/                     images for this README
 ├── golden/                     transformers reference outputs for the accuracy gate
 ├── tests/p5/                   server tests: OpenAI / Anthropic APIs, batching, agent loop, stress, vision
 ├── tools/
