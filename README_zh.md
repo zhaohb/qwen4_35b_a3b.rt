@@ -149,7 +149,7 @@ qwen4_35b_a3b.rt/
 
 Windows 11 的 Panther Lake 笔记本上，GPU 只能看到一部分系统内存（32 GB 的机器约 16.5 GiB），放不下 24.9 GB 的 int4 权重。设置 `Q4_OFFLOAD=1` 后，稠密权重、int8 lm_head 和 KV cache 留在 GPU 上，路由专家分成三层：
 
-- **T0：** 每层最常用的专家常驻 GPU，前两层（前面没有层可以用来预测）的专家全部常驻。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
+- **T0：** 每层最常用的专家常驻 GPU，前两层以及开 MTP 时的 MTP 层（前面没有层可以用来预测）的专家全部常驻。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
 - **T1：** 其余专家的槽位缓存，默认 2.5 GB，用 ARC 管理（最近列表 + 频率列表），反复使用的专家不会被一次性的预取和 prompt 扫描挤掉。
 - **T2：** 磁盘上的专家文件（`q4rt_experts_int4.bin`，含 MTP 层共 18.6 GB），用无缓冲 I/O 读取，页缓存不增长。
 
@@ -247,6 +247,7 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 | `Q4_EXPERT_PREFETCH_ROWS` | 2 | MTP verify / batch：每层最多读取几行的合并候选 |
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 淘汰策略：`arc` 或 `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | 专家全部放进 T0 的前几层（预算小时自动减少） |
+| `Q4_EXPERT_T0_FULL_MTP=0` | 开 | 开 MTP 时不再把 MTP 层的专家全部放进 T0 |
 | `Q4_EXPERT_TOKEN_MEMO=0` | 开 | 关闭按 token 记忆、预取前两层和 MTP 层专家的功能 |
 | `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
 | `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |

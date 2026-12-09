@@ -218,21 +218,25 @@ impl<'g> Offload<'g> {
             free = free.min(a.saturating_sub(2 << 30));
         }
         // Q4_EXPERT_T0_FULL (2): the first layers whose experts are all resident (no earlier layer predicts them;
-        // they had the most reads at the handoff), fewer if the other layers would get under 32 experts each
+        // they had the most reads at the handoff); with MTP also the MTP layer (Q4_EXPERT_T0_FULL_MTP, default on:
+        // no earlier layer predicts it either, and every draft runs it). The MTP layer goes first, then the first
+        // layers, while the other layers would get under 32 experts each.
         let recs = (free / self.rec as u64) as usize;
-        let fit_with = |full: usize| recs.saturating_sub(full * ne) / (nl - full).max(1);
+        let fit_with = |n_full: usize| recs.saturating_sub(n_full * ne) / (nl - n_full).max(1);
         let mut full = std::env::var("Q4_EXPERT_T0_FULL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).min(nl.saturating_sub(1));
-        while full > 0 && fit_with(full) < 32 {
-            full -= 1;
+        let mut mtp_full = mtp && self.nl > self.nt && std::env::var("Q4_EXPERT_T0_FULL_MTP").map_or(true, |v| v != "0");
+        while (full > 0 || mtp_full) && fit_with(full + mtp_full as usize) < 32 {
+            if mtp_full { mtp_full = false } else { full -= 1 }
         }
-        let fit = fit_with(full);
+        let fit = fit_with(full + mtp_full as usize);
         let n0 = match std::env::var("Q4_EXPERT_GPU_RATIO").ok().and_then(|v| v.parse::<f64>().ok()) {
             Some(r) => (ne as f64 * r).floor() as usize,
             None => fit,
         }
         .min(ne);
         let s = std::time::Instant::now();
-        let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if l < full { ne } else if l < nl { n0 } else { 0 }].to_vec()).collect();
+        let whole = |l: usize| l < full || (mtp_full && l == self.nt);
+        let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if whole(l) { ne } else if l < nl { n0 } else { 0 }].to_vec()).collect();
         self.cache.borrow_mut().load_t0(self.gpu, &ids)?;
         self.cold.set(ne - n0);
         self.t0_done.set(true);
@@ -248,8 +252,8 @@ impl<'g> Offload<'g> {
             (reserve + margin) as f64 / 1e9,
             if n0 > fit { " (Q4_EXPERT_GPU_RATIO over the budget: may fail with out of device memory)" } else { "" }
         );
-        if full > 0 {
-            eprintln!("offload: T0 holds every expert of the first {full} layer(s)");
+        if full > 0 || mtp_full {
+            eprintln!("offload: T0 holds every expert of the first {full} layer(s){}", if mtp_full { " and of the MTP layer" } else { "" });
         }
         Ok(())
     }

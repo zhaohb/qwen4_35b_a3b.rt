@@ -150,7 +150,7 @@ qwen4_35b_a3b.rt/
 
 On a Windows 11 Panther Lake laptop the GPU can see only part of system memory (about 16.5 GiB on a 32 GB machine), which does not hold the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the engine keeps the dense weights, the int8 lm_head and the KV cache on the GPU and splits the routed experts into three tiers:
 
-- **T0:** the hottest experts of every layer, resident on the GPU, and every expert of the first two layers (no earlier layer can predict them). Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
+- **T0:** the hottest experts of every layer, resident on the GPU, and every expert of the first two layers and, with MTP, of the MTP layer (no earlier layer can predict them). Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
 - **T1:** a slot cache for the other experts, 2.5 GB by default, managed by ARC (recency and frequency lists), so the experts the tokens keep reusing survive one-off prefetches and prompt scans.
 - **T2:** the expert file on disk (`q4rt_experts_int4.bin`, 18.6 GB including the MTP layer), read with unbuffered I/O so the page cache does not grow.
 
@@ -248,6 +248,7 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 | `Q4_EXPERT_PREFETCH_ROWS` | 2 | MTP verify / batch lists: rows' worth of merged candidates read per layer |
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 replacement: `arc` or `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | First layers whose experts are all in T0 (fewer when the budget is small) |
+| `Q4_EXPERT_T0_FULL_MTP=0` | on | With MTP, do not keep every expert of the MTP layer in T0 |
 | `Q4_EXPERT_TOKEN_MEMO=0` | on | Turn off the per-token memo that prefetches the first layers' and the MTP layer's experts |
 | `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
 | `Q4_EXPERT_FILE` | next to the model | Path of the expert file |
