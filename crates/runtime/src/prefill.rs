@@ -628,7 +628,7 @@ impl<'g> Engine<'g> {
             match *job {
                 VJob::Offload { l, ids, stride, m, k, x, ldx } => {
                     // signals the point itself (also on an error)
-                    self.off.as_ref().unwrap().serve_rows_layer(l, ids, stride, m, k, x, ldx, &vs.events[2 * i + 1])?;
+                    self.off.as_ref().unwrap().serve_rows_layer(l, ids, stride, m, k, x, ldx, std::ptr::null_mut(), 0, &vs.events[2 * i + 1])?;
                     let e = vs.stats.entry(kind).or_insert((0, 0.0, 0.0));
                     e.0 += 1;
                     e.1 += (t1 - t0).as_secs_f64();

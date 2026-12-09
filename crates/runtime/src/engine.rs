@@ -823,11 +823,11 @@ impl<'g> Engine<'g> {
                 }
                 // (these signal `done` themselves, also on an error)
                 let r = match rows {
-                    Rows::Decode => off.serve_layer(l, &self.bufs["ids"], &self.bufs["mixed"], k, &off.done[l]),
+                    Rows::Decode => off.serve_layer(l, &self.bufs["ids"], &self.bufs["mixed"], k, self.bufs["wts"].ptr as *mut u8, &off.done[l]),
                     Rows::Chunk(m) => {
                         let pf = self.prefill.as_ref().unwrap();
-                        let ((b, stride), (x, ldx)) = (&pf.bufs["ids"], &pf.bufs["mixed"]);
-                        off.serve_rows_layer(l, b.ptr as *const u8, *stride, m, k, x.ptr as *const u8, *ldx, &off.done[l])
+                        let ((b, stride), (x, ldx), (w, ws)) = (&pf.bufs["ids"], &pf.bufs["mixed"], &pf.bufs["wts"]);
+                        off.serve_rows_layer(l, b.ptr as *const u8, *stride, m, k, x.ptr as *const u8, *ldx, w.ptr as *mut u8, *ws, &off.done[l])
                     }
                 };
                 if let Err(e) = r {
@@ -971,7 +971,7 @@ impl<'g> Engine<'g> {
                     }
                     let t1 = std::time::Instant::now();
                     let k = self.m.cfg.num_experts_per_tok as usize;
-                    self.off.as_ref().unwrap().serve_layer(*l, &self.bufs["ids"], &self.bufs["mixed"], k, &sp.events[2 * i + 1])?;
+                    self.off.as_ref().unwrap().serve_layer(*l, &self.bufs["ids"], &self.bufs["mixed"], k, self.bufs["wts"].ptr as *mut u8, &sp.events[2 * i + 1])?;
                     let e = sp.stats.entry("offload").or_insert((0, 0.0, 0.0, 0.0));
                     e.0 += 1;
                     e.1 += (t1 - t0).as_secs_f64();

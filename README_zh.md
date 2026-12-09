@@ -248,6 +248,7 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 淘汰策略：`arc` 或 `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | 专家全部放进 T0 的前几层（预算小时自动减少） |
 | `Q4_EXPERT_T0_FULL_MTP=0` | 开 | 开 MTP 时不再把 MTP 层的专家全部放进 T0 |
+| `Q4_EXPERT_SKIP_MISSING=1` | 关 | **实验功能，会改变输出**：decode / verify / batch 时，不在 T0、也没有已读完 T1 槽位的专家直接跳过，不读 SSD（输出按 0 计，其余路由权重乘以 1 /（1 − 它的权重））。不再等待读盘，prompt 的 prefill 仍然精确。实测普通 decode 快 5–10%，MTP 快 20%；所试样例的答案都正确，但文字与精确输出不同 |
 | `Q4_EXPERT_TOKEN_MEMO=0` | 开 | 关闭按 token 记忆、预取前两层和 MTP 层专家的功能 |
 | `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
 | `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |

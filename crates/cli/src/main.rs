@@ -798,6 +798,9 @@ fn offload_report(s: &runtime::offload::Stats, toks: usize) {
 
 /// The expert sources of the decode phase alone: `s` minus the stats `p` at the end of the prefill.
 fn offload_report_decode(s: &runtime::offload::Stats, p: &runtime::offload::Stats, toks: usize) {
+    if s.skipped > p.skipped {
+        eprintln!("offload, decode only: {:.2} expert uses per token skipped (Q4_EXPERT_SKIP_MISSING=1)", (s.skipped - p.skipped) as f64 / toks.max(1) as f64);
+    }
     let (t0, t1, pf, miss) = (s.t0 - p.t0, s.t1 - p.t1, s.pf_hit - p.pf_hit, s.miss - p.miss);
     let all = (t0 + t1 + pf + miss).max(1) as f64;
     let pc = |v: u64| 100.0 * v as f64 / all;

@@ -249,6 +249,7 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 replacement: `arc` or `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | First layers whose experts are all in T0 (fewer when the budget is small) |
 | `Q4_EXPERT_T0_FULL_MTP=0` | on | With MTP, do not keep every expert of the MTP layer in T0 |
+| `Q4_EXPERT_SKIP_MISSING=1` | off | **Experiment, changes the output**: during decode / verify / batch, an expert that is not in T0 and has no completed T1 slot is skipped instead of read (it contributes 0 and the token's other routing weights are scaled by 1 / (1 − its weight)). No read waits; prompt prefill stays exact. Measured: 5–10% faster plain decode, 20% faster MTP; answers stay correct in the samples tried, but the text differs from the exact output |
 | `Q4_EXPERT_TOKEN_MEMO=0` | on | Turn off the per-token memo that prefetches the first layers' and the MTP layer's experts |
 | `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
 | `Q4_EXPERT_FILE` | next to the model | Path of the expert file |

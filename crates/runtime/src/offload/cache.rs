@@ -41,6 +41,8 @@ pub struct Stats {
     /// Reads started at the handoff (not prefetched).
     pub miss: u64,
     pub prefetched: u64,
+    /// Uses dropped by the skip experiment (Q4_EXPERT_SKIP_MISSING=1).
+    pub skipped: u64,
     /// Seconds the handoffs waited for reads.
     pub stall_s: f64,
 }
@@ -56,6 +58,8 @@ pub struct Cache<'g> {
     t0: Option<Buf<'g>>,
     t0_base: u64,
     t1: Buf<'g>,
+    /// An all-zero record (the skip experiment's dropped experts compute 0).
+    zero: Buf<'g>,
     t0_of: Vec<Vec<u32>>,
     t1_of: HashMap<(u16, u16), u32>,
     slots: Vec<Slot>,
@@ -80,6 +84,8 @@ impl<'g> Cache<'g> {
     pub fn new(gpu: &'g Gpu, nl: usize, ne: usize, rec: usize, nslots: usize, io: Io) -> Result<Cache<'g>> {
         let mut etab = gpu.alloc(MemKind::Shared, nl * 256 * 8, 4096)?;
         let t1 = gpu.alloc(MemKind::Host, nslots.max(1) * rec, 1 << 21).context("offload T1")?;
+        let mut zero = gpu.alloc(MemKind::Host, rec, 4096).context("offload zero record")?;
+        zero.as_slice_mut::<u8>().fill(0);
         // every entry at slot 0 until a step makes its expert resident (a step writes the entry of every expert it
         // selects before its kernels run)
         etab.as_slice_mut::<u64>().fill(t1.ptr as u64);
@@ -92,6 +98,7 @@ impl<'g> Cache<'g> {
             t0: None,
             t0_base: 0,
             t1,
+            zero,
             t0_of: vec![vec![u32::MAX; ne]; nl],
             t1_of: HashMap::new(),
             slots: (0..nslots).map(|_| Slot { key: None, last: (0, 0), read: None, pf: false, freq: false }).collect(),
@@ -275,8 +282,10 @@ impl<'g> Cache<'g> {
     }
 
     /// Makes layer `l`'s experts `ids` resident and writes their table entries; the reads to wait for (in flight)
-    /// are added to `wait`.
-    pub fn resolve(&mut self, l: usize, ids: impl IntoIterator<Item = u32>, wait: &mut Vec<Flag>) -> Result<()> {
+    /// are added to `wait`. `skip` (the skip experiment): an expert not ready (no T0 copy, no completed T1 slot) is
+    /// not read but pointed at the zero record and marked in the returned set.
+    pub fn resolve(&mut self, l: usize, ids: impl IntoIterator<Item = u32>, wait: &mut Vec<Flag>, skip: bool) -> Result<[bool; 256]> {
+        let mut missing = [false; 256];
         let rec = self.rec as u64;
         let tab = self.etab.ptr as *mut u64;
         let mut seen = [false; 256];
@@ -294,6 +303,13 @@ impl<'g> Cache<'g> {
                 self.layer_stats[l][0] += 1;
                 self.t0_base + self.t0_of[l][e] as u64 * rec
             } else {
+                let ready = self.t1_of.get(&(l as u16, e as u16)).is_some_and(|&i| !self.slots[i as usize].read.as_ref().is_some_and(Flag::pending));
+                if skip && !ready {
+                    missing[e] = true;
+                    self.stats.skipped += 1;
+                    unsafe { tab.add(l * 256 + e).write_volatile(self.zero.ptr as u64) };
+                    continue;
+                }
                 let i = match self.t1_of.get(&(l as u16, e as u16)) {
                     Some(&i) => {
                         let s = &mut self.slots[i as usize];
@@ -324,7 +340,7 @@ impl<'g> Cache<'g> {
             };
             unsafe { tab.add(l * 256 + e).write_volatile(addr) };
         }
-        Ok(())
+        Ok(missing)
     }
 
     /// Starts reading the experts `cand` of layer `l1` that are not resident, into slots layer `l` may take (the

@@ -76,6 +76,12 @@ pub struct Snapshot {
 
 /// Seconds between published snapshots.
 const PUBLISH_S: f64 = 0.5;
+/// f32 -> bf16, round to nearest even.
+fn to_bf(x: f32) -> u16 {
+    let b = x.to_bits();
+    (b.wrapping_add(0x7FFF + ((b >> 16) & 1)) >> 16) as u16
+}
+
 /// Lists of more rows (prompt chunks) are not predicted: their layers read every cold expert anyway.
 const MAX_PREDICT_ROWS: usize = 16;
 /// The first layers of a step, whose experts the token memo prefetches.
@@ -105,6 +111,8 @@ pub struct Offload<'g> {
     pf2_k: usize,
     /// Multi-row lists: at most this many rows' worth of candidates per layer are read.
     pf_rows: usize,
+    /// Q4_EXPERT_SKIP_MISSING=1: the skip experiment (changes the output).
+    skip_missing: bool,
     /// Token memo: (token, layer) -> the experts it selected there last (MEMO_LAYERS and the MTP layer); the
     /// current step's tokens (one per row); the step was started by begin_step.
     memo: Option<RefCell<std::collections::HashMap<(u32, u16), Vec<u8>>>>,
@@ -172,6 +180,7 @@ impl<'g> Offload<'g> {
             pf_k,
             pf2_k,
             pf_rows,
+            skip_missing: std::env::var("Q4_EXPERT_SKIP_MISSING").is_ok_and(|v| v == "1"),
             memo: std::env::var("Q4_EXPERT_TOKEN_MEMO").map_or(true, |v| v != "0").then(Default::default),
             step_tokens: RefCell::new(vec![]),
             stepped: Cell::new(false),
@@ -291,6 +300,12 @@ impl<'g> Offload<'g> {
 
     /// [`Offload::ensure_all`] for the ids of `rows` rows (a prompt chunk's is a scan of the cache).
     pub fn ensure_rows(&self, l: usize, ids: impl IntoIterator<Item = u32>, rows: usize) -> Result<()> {
+        self.ensure_skip(l, ids, rows, false).map(|_| ())
+    }
+
+    /// [`Offload::ensure_rows`]; `skip`: the experts not ready are dropped instead of read (their set returned).
+    fn ensure_skip(&self, l: usize, ids: impl IntoIterator<Item = u32>, rows: usize, skip: bool) -> Result<[bool; 256]> {
+        let missing: [bool; 256];
         let mut wait = vec![];
         {
             let mut c = self.cache.borrow_mut();
@@ -299,9 +314,9 @@ impl<'g> Offload<'g> {
                 c.next_step();
             }
             c.scan = rows > MAX_PREDICT_ROWS;
-            let r = c.resolve(l, ids, &mut wait);
+            let r = c.resolve(l, ids, &mut wait, skip);
             c.scan = false;
-            r?;
+            missing = r?;
         }
         if !wait.is_empty() {
             let t = std::time::Instant::now();
@@ -314,6 +329,31 @@ impl<'g> Offload<'g> {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.published.get().elapsed().as_secs_f64() >= PUBLISH_S {
             self.publish();
+        }
+        Ok(missing)
+    }
+
+    /// The skip experiment (Q4_EXPERT_SKIP_MISSING=1, changes the output): the rows' experts that are not ready are
+    /// dropped (zero record) and each row's other routing weights (bf16 at `wts + t * wstride`, `k` per row, summing
+    /// to 1) scaled by 1 / (1 - the dropped ones'); lists of more rows (prompt chunks) stay exact.
+    fn ensure_sel(&self, l: usize, sel: &[u32], rows: usize, k: usize, wts: *mut u8, wstride: usize) -> Result<()> {
+        let missing = self.ensure_skip(l, sel.iter().copied(), rows, rows <= MAX_PREDICT_ROWS)?;
+        if missing.iter().any(|&b| b) {
+            for t in 0..rows {
+                let w = unsafe { std::slice::from_raw_parts_mut(wts.add(t * wstride) as *mut u16, k) };
+                let ids = &sel[t * k..(t + 1) * k];
+                let all: f32 = w.iter().map(|&v| predict::bf(v)).sum();
+                let gone: f32 = ids.iter().zip(w.iter()).filter(|(e, _)| missing[(**e as usize).min(255)]).map(|(_, &v)| predict::bf(v)).sum();
+                if gone == 0.0 {
+                    continue;
+                }
+                let scale = if all - gone > 0.0 { all / (all - gone) } else { 0.0 };
+                for (e, v) in ids.iter().zip(w.iter_mut()) {
+                    *v = if missing[(*e as usize).min(255)] { 0 } else { to_bf(predict::bf(*v) * scale) };
+                }
+            }
+            // the weights before the GPU's release
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         }
         Ok(())
     }
@@ -356,7 +396,7 @@ impl<'g> Offload<'g> {
     pub fn serve_layers(&self, layers: std::ops::Range<usize>, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize) -> Result<()> {
         for l in layers {
             self.wait_ready(l)?;
-            self.serve_layer(l, ids, mixed, k, &self.done[l])?;
+            self.serve_layer(l, ids, mixed, k, std::ptr::null_mut(), &self.done[l])?;
         }
         Ok(())
     }
@@ -377,7 +417,7 @@ impl<'g> Offload<'g> {
     pub fn serve_rows(&self, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize) -> Result<()> {
         for l in 0..self.nt {
             self.wait_ready(l)?;
-            self.serve_rows_layer(l, ids, stride, m, k, x, ldx, &self.done[l])?;
+            self.serve_rows_layer(l, ids, stride, m, k, x, ldx, std::ptr::null_mut(), 0, &self.done[l])?;
         }
         Ok(())
     }
@@ -386,7 +426,7 @@ impl<'g> Offload<'g> {
     /// list of a few rows (verify, batch), the next layers' experts predicted from every row's MoE input (bf16 [h]
     /// at `x + t * ldx`) are prefetched.
     #[allow(clippy::too_many_arguments)]
-    pub fn serve_rows_layer(&self, l: usize, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize, done: &ze::Event<'_>) -> Result<()> {
+    pub fn serve_rows_layer(&self, l: usize, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize, wts: *mut u8, wstride: usize, done: &ze::Event<'_>) -> Result<()> {
         let sel: Vec<u32> = (0..m).flat_map(|t| (0..k).map(move |j| unsafe { *(ids.add(t * stride) as *const u32).add(j) })).collect();
         // copied before the release: the GPU overwrites them in the next layer
         let xs: Vec<Vec<f32>> = if self.predicts(l) && m <= MAX_PREDICT_ROWS && !x.is_null() {
@@ -394,7 +434,7 @@ impl<'g> Offload<'g> {
         } else {
             vec![]
         };
-        let r = self.ensure_rows(l, sel.iter().copied(), m);
+        let r = if self.skip_missing && !wts.is_null() { self.ensure_sel(l, &sel, m, k, wts, wstride) } else { self.ensure_rows(l, sel.iter().copied(), m) };
         done.host_signal()?;
         r?;
         self.remember(l, &sel, k);
@@ -483,12 +523,12 @@ impl<'g> Offload<'g> {
     /// One decode handoff after layer `l`'s router (its ids are in `ids`): make the `k` experts resident, signal
     /// `done`, then prefetch layer l + 1's predicted experts from this layer's MoE input `mixed` (bf16 [h]). Also
     /// called by the CPU split's host loop (the handoff is one of its points then).
-    pub fn serve_layer(&self, l: usize, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize, done: &ze::Event<'_>) -> Result<()> {
+    pub fn serve_layer(&self, l: usize, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize, wts: *mut u8, done: &ze::Event<'_>) -> Result<()> {
         let k = k.min(16);
         let sel: [u32; 16] = std::array::from_fn(|i| if i < k { unsafe { *(ids.ptr as *const u32).add(i) } } else { 0 });
         // copied before the release: the GPU overwrites it in the next layer
         let xs = if self.predicts(l) { vec![self.row_f32(mixed.ptr as *const u8)] } else { vec![] };
-        let r = self.ensure_all(l, sel[..k].iter().copied());
+        let r = if self.skip_missing && !wts.is_null() { self.ensure_sel(l, &sel[..k], 1, k, wts, 0) } else { self.ensure_all(l, sel[..k].iter().copied()) };
         // release the GPU even on an error (the step then fails after the fence)
         done.host_signal()?;
         r?;
