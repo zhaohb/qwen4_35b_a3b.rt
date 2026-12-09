@@ -179,7 +179,7 @@ set Q4_OFFLOAD=1
 target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-设置 `Q4_OFFLOAD=1` 后，server 的默认值就是实测最优的配置：**128K 上下文**（`--max-ctx 131072`，8-bit KV）、T1 2.5 GB、GPU 余量 0.1 GB、prefill chunk 1024、MTP k=2 + prompt lookup，请求未指定 temperature 时按 greedy 处理（`--default-temperature 0`）。128K 的 KV cache（2.0 GB）让 T0 降到每层 92/256 个专家（另加第 0、1 层全部常驻）；`--max-ctx` 设小一些 T0 会更大（8K 时每层 125 个），更长的上下文请加 `Q4_KV_CPU=1`（见下）。`--slots 4` 与 Linux 上用法相同。
+设置 `Q4_OFFLOAD=1` 后，server 的默认值就是实测最优的配置：**128K 上下文**（`--max-ctx 131072`，8-bit KV）、T1 2.5 GB、GPU 余量 0.1 GB、prefill chunk 1024、MTP k=2 + prompt lookup，请求未指定 temperature 时按 greedy 处理（`--default-temperature 0`）。上下文不小于 32K 时，KV cache（8-bit）默认放在 CPU 内存，原本占用的 GPU 预算留给 T0：128K 下 server 每层常驻 113/256 个专家（另加第 0、1 层全部常驻）；如果 KV 放在 GPU 上（`Q4_KV_CPU=0`），2.0 GB 的 KV 会让 T0 降到每层约 90 个。`--slots 4` 与 Linux 上用法相同。
 
 ### 性能（Arc B390 笔记本，32 GB LPDDR5x，int4 group 32）
 
@@ -187,12 +187,14 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 
 | Prompt | 模式 | TTFT | TPOT | T0（每层常驻专家） |
 |---|---|---:|---:|---|
-| 1K（1020 token） | 普通 | 2.37 s | **58.7 ms**（17.0 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
-| 1K | MTP k=2 + prompt lookup | 2.54 s | **39.2 ms**（25.5 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
-| 4K（4094 token） | 普通 | 5.27 s | **61.3 ms**（16.3 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
-| 4K | MTP k=2 + prompt lookup | 5.58 s | **43.8 ms**（22.8 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
+| 1K（1020 token） | 普通 | 2.39 s | **58.4 ms**（17.1 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
+| 1K | MTP k=2 + prompt lookup | 2.56 s | **38.2 ms**（26.2 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
+| 4K（4094 token） | 普通 | 5.28 s | **60.8 ms**（16.4 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
+| 4K | MTP k=2 + prompt lookup | 5.56 s | **43.5 ms**（23.0 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
+| 1K，128K 上下文（server 默认） | MTP k=2 + prompt lookup | 2.70 s | **41.8 ms**（23.9 tok/s） | 117 / 256 = 46%，第 0、1 层全部 256 个；KV 在 CPU 内存 |
+| 4K，128K 上下文 | MTP k=2 + prompt lookup | 5.98 s | **45.4 ms**（22.0 tok/s） | 117 / 256 = 46%，第 0、1 层全部 256 个；KV 在 CPU 内存 |
 
-长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms；这是上面这些预取和缓存改动之前测的）。
+长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.71 s**（此时 TPOT 为 64.5 ms）。每行交替跑 3 轮取最好的一次，每次输出都相同；8K 是 `q4rt decode` 的默认上下文，128K 是 server 的默认上下文。
 
 **这些测试的配置：**
 
@@ -203,9 +205,9 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 | T1 | 1412 个槽位，2.50 GB，ARC 淘汰策略（prompt 的 chunk 按扫描处理） |
 | 预取 | 按行预测（decode，以及 MTP verify 和 batch 的每一行）：下一层的前 12 个和再下一层的前 4 个专家；MTP 层按 token 记忆表预取；交接要等的读盘排在预取前面；4 个 I/O 线程 |
 | Prefill | 按层分组（每个冷专家每个 prompt 只读一次），PLE 行在后台读取 |
-| KV cache | 8-bit（KV8，offload 下默认开启），放在 GPU 上，8192 位置的上下文占 0.12 GB |
+| KV cache | 8-bit（KV8，offload 下默认开启）；8K 时放在 GPU（0.12 GB），32K 及以上默认放在 CPU 内存（128K 占 1.57 GB 主机内存） |
 | MTP | k=2，开启 prompt lookup 和校准过的步数策略；接受率 0.80（1K）/ 0.73（4K） |
-| 关闭 | 视觉塔，CPU split（CPU 和 GPU 共用内存总线，没有收益），`Q4_KV_CPU` |
+| 关闭 | 视觉塔，CPU split（CPU 和 GPU 共用内存总线，没有收益） |
 | 等待读盘（decode 阶段，1K 普通） | 每 token 交接时读盘 4.3 次，等待 5.9 ms；第 0、1 层没有缺页 |
 
 默认的 GPU 余量 0.1 GB 离 GPU 上限很近；如果还有其他程序在用 GPU，请设 `Q4_GPU_MARGIN_GB=0.2` 或更大。
@@ -252,7 +254,7 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 | `Q4_EXPERT_VERIFY=0` | 开 | 读专家时不核对校验和 |
 | `Q4_PF_GROUP` | 自动 | prefill 每组的层数（默认按 T1 大小算） |
 | `Q4_PF_GROUP_TOKENS` | 16384 | prefill 超级块的 token 数（更长的 prompt 会切开） |
-| `Q4_KV_CPU=1` | 关 | KV cache 放在 CPU 内存，用于长上下文 |
+| `Q4_KV_CPU` | 自动 | `1`：KV cache 放在 CPU 内存，`0`：放在 GPU；默认在上下文不小于 32K 且空闲物理内存放得下时放在 CPU 内存 |
 | `Q4_KV_CPU_STAGE` | 65536 | 每层 GPU staging buffer 的行数 |
 | `Q4_KV_CPU_CHECK=1` | 关 | 把 staging 中的 KV 与主机上的副本对比（调试用） |
 | `Q4_MTP=0` | 开 | 不加载 MTP 层（腾出它的专家占用的预算） |

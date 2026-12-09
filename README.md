@@ -180,7 +180,7 @@ set Q4_OFFLOAD=1
 target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K context** (`--max-ctx 131072`, 8-bit KV), T1 2.5 GB, GPU margin 0.1 GB, prefill chunk 1024, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature (`--default-temperature 0`). The 128K KV cache (2.0 GB) leaves T0 92 of 256 experts per layer (plus layers 0-1 complete); a smaller `--max-ctx` gives T0 more room (8K: 125 per layer), and for longer contexts add `Q4_KV_CPU=1` (below). `--slots 4` works as on Linux.
+With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K context** (`--max-ctx 131072`, 8-bit KV), T1 2.5 GB, GPU margin 0.1 GB, prefill chunk 1024, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature (`--default-temperature 0`). At 32K+ contexts the KV cache (8-bit) lives in CPU memory by default, so its GPU budget goes to T0: at 128K the server keeps 113 of 256 experts per layer (plus layers 0-1 complete) instead of about 90 with the 2.0 GB KV cache on the GPU (`Q4_KV_CPU=0`). `--slots 4` works as on Linux.
 
 ### Performance (Arc B390 laptop, 32 GB LPDDR5x, int4 group 32)
 
@@ -188,12 +188,14 @@ With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K
 
 | Prompt | Mode | TTFT | TPOT | T0 (resident experts per layer) |
 |---|---|---:|---:|---|
-| 1K (1020 tokens) | plain | 2.37 s | **58.7 ms** (17.0 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
-| 1K | MTP k=2 + prompt lookup | 2.54 s | **39.2 ms** (25.5 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
-| 4K (4094 tokens) | plain | 5.27 s | **61.3 ms** (16.3 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
-| 4K | MTP k=2 + prompt lookup | 5.58 s | **43.8 ms** (22.8 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
+| 1K (1020 tokens) | plain | 2.39 s | **58.4 ms** (17.1 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
+| 1K | MTP k=2 + prompt lookup | 2.56 s | **38.2 ms** (26.2 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
+| 4K (4094 tokens) | plain | 5.28 s | **60.8 ms** (16.4 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
+| 4K | MTP k=2 + prompt lookup | 5.56 s | **43.5 ms** (23.0 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
+| 1K, 128K context (the server's) | MTP k=2 + prompt lookup | 2.70 s | **41.8 ms** (23.9 tok/s) | 117 / 256 = 46%, layers 0-1 all 256; KV in CPU memory |
+| 4K, 128K context | MTP k=2 + prompt lookup | 5.98 s | **45.4 ms** (22.0 tok/s) | 117 / 256 = 46%, layers 0-1 all 256; KV in CPU memory |
 
-For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms; measured before the prefetch and cache changes above).
+For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.71 s** (TPOT then 64.5 ms). Best of 3 alternating runs per row, the same output in every run; the 8K rows are `q4rt decode`'s default context, the 128K rows the server's.
 
 **Configuration of these runs:**
 
@@ -204,9 +206,9 @@ For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_
 | T1 | 1412 slots, 2.50 GB, ARC replacement (prompt chunks treated as scans) |
 | Prefetch | per row (decode, and every row of an MTP verify or a batch) the top 12 predicted experts of the next layer and the top 4 of the one after it; the MTP layer from a per-token memo; reads a layer waits for go before queued prefetches; 4 I/O threads |
 | Prefill | layer-grouped (each cold expert read once per prompt), PLE rows read in the background |
-| KV cache | 8-bit (KV8, the default with the offload) on the GPU, 0.12 GB for the 8192-position context |
+| KV cache | 8-bit (KV8, the default with the offload); on the GPU at 8K (0.12 GB), in CPU memory at 32K+ (the default; 1.57 GB of host memory at 128K) |
 | MTP | k=2 with prompt-lookup drafts and the calibrated step policy; acceptance 0.80 (1K) / 0.73 (4K) |
-| Off | vision tower, CPU split (no gain: CPU and GPU share the memory bus), `Q4_KV_CPU` |
+| Off | vision tower, CPU split (no gain: CPU and GPU share the memory bus) |
 | Waiting for reads (decode phase, 1K plain) | 4.3 expert reads per token at the handoff, 5.9 ms per token; none in layers 0-1 |
 
 The default GPU margin of 0.1 GB leaves little headroom below the GPU limit; set `Q4_GPU_MARGIN_GB=0.2` or more if other programs use the GPU.
@@ -253,7 +255,7 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 | `Q4_EXPERT_VERIFY=0` | on | Do not check each expert read against its checksum |
 | `Q4_PF_GROUP` | auto | Layers per prefill group (by default from the T1 size) |
 | `Q4_PF_GROUP_TOKENS` | 16384 | Tokens per prefill super-chunk (longer prompts are split) |
-| `Q4_KV_CPU=1` | off | KV cache in CPU memory, for long contexts |
+| `Q4_KV_CPU` | auto | `1`: KV cache in CPU memory, `0`: on the GPU; by default in CPU memory at 32K+ contexts (when it fits the free physical memory) |
 | `Q4_KV_CPU_STAGE` | 65536 | Rows of the per-layer GPU staging buffer |
 | `Q4_KV_CPU_CHECK=1` | off | Compare the staged KV against the host copy (debugging) |
 | `Q4_MTP=0` | on | Do not load the MTP layer (frees its experts' budget) |
