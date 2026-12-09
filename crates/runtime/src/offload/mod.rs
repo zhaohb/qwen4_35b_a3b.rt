@@ -111,7 +111,7 @@ pub struct Offload<'g> {
     pf2_k: usize,
     /// Multi-row lists: at most this many rows' worth of candidates per layer are read.
     pf_rows: usize,
-    /// Q4_EXPERT_SKIP_MISSING=1: the skip experiment (changes the output).
+    /// Skip the experts not ready (default; changes the output). Q4_EXPERT_SKIP_MISSING=0: read them (exact).
     skip_missing: bool,
     /// Token memo: (token, layer) -> the experts it selected there last (MEMO_LAYERS and the MTP layer); the
     /// current step's tokens (one per row); the step was started by begin_step.
@@ -180,7 +180,7 @@ impl<'g> Offload<'g> {
             pf_k,
             pf2_k,
             pf_rows,
-            skip_missing: std::env::var("Q4_EXPERT_SKIP_MISSING").is_ok_and(|v| v == "1"),
+            skip_missing: std::env::var("Q4_EXPERT_SKIP_MISSING").map_or(true, |v| v != "0"),
             memo: std::env::var("Q4_EXPERT_TOKEN_MEMO").map_or(true, |v| v != "0").then(Default::default),
             step_tokens: RefCell::new(vec![]),
             stepped: Cell::new(false),
@@ -333,7 +333,7 @@ impl<'g> Offload<'g> {
         Ok(missing)
     }
 
-    /// The skip experiment (Q4_EXPERT_SKIP_MISSING=1, changes the output): the rows' experts that are not ready are
+    /// Skipping (the default, Q4_EXPERT_SKIP_MISSING=0: off; changes the output): the rows' experts that are not ready are
     /// dropped (zero record) and each row's other routing weights (bf16 at `wts + t * wstride`, `k` per row, summing
     /// to 1) scaled by 1 / (1 - the dropped ones'); lists of more rows (prompt chunks) stay exact.
     fn ensure_sel(&self, l: usize, sel: &[u32], rows: usize, k: usize, wts: *mut u8, wstride: usize) -> Result<()> {

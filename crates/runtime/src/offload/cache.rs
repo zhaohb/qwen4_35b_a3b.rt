@@ -41,7 +41,7 @@ pub struct Stats {
     /// Reads started at the handoff (not prefetched).
     pub miss: u64,
     pub prefetched: u64,
-    /// Uses dropped by the skip experiment (Q4_EXPERT_SKIP_MISSING=1).
+    /// Uses dropped because the expert was not ready (Q4_EXPERT_SKIP_MISSING, on by default).
     pub skipped: u64,
     /// Seconds the handoffs waited for reads.
     pub stall_s: f64,
