@@ -150,8 +150,8 @@ qwen4_35b_a3b.rt/
 
 On a Windows 11 Panther Lake laptop the GPU can see only part of system memory (about 16.5 GiB on a 32 GB machine), which does not hold the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the engine keeps the dense weights, the int8 lm_head and the KV cache on the GPU and splits the routed experts into three tiers:
 
-- **T0:** the hottest experts of every layer, resident on the GPU. Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
-- **T1:** a slot cache for the other experts, 2.5 GB by default.
+- **T0:** the hottest experts of every layer, resident on the GPU, and every expert of the first two layers (no earlier layer can predict them). Its size is computed at startup from the GPU budget (Level Zero global memory and the DXGI budget, minus everything else and a margin); experts are ranked by a heat file.
+- **T1:** a slot cache for the other experts, 2.5 GB by default, managed by ARC (recency and frequency lists), so the experts the tokens keep reusing survive one-off prefetches and prompt scans.
 - **T2:** the expert file on disk (`q4rt_experts_int4.bin`, 18.6 GB including the MTP layer), read with unbuffered I/O so the page cache does not grow.
 
 The MoE kernels read experts through a per-layer address table, so the output is **byte-identical** to the GPU-resident path; only the place the weights live changes. Decode hands each layer's routing over to a host thread, which fills the table and prefetches the next layer's predicted experts; prefill runs layer by layer over all chunks, so each cold expert is read once per prompt. MTP, prompt lookup and multi-slot batching work under offload. Only the int4 checkpoint is supported (FP8 experts are twice as large).
@@ -180,7 +180,7 @@ set Q4_OFFLOAD=1
 target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K context** (`--max-ctx 131072`, 8-bit KV), T1 2.5 GB, GPU margin 0.1 GB, prefill chunk 1024, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature (`--default-temperature 0`). The 128K KV cache (2.0 GB) leaves T0 96 of 256 experts per layer; a smaller `--max-ctx` gives T0 more room (8K: 128 per layer), and for longer contexts add `Q4_KV_CPU=1` (below). `--slots 4` works as on Linux.
+With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K context** (`--max-ctx 131072`, 8-bit KV), T1 2.5 GB, GPU margin 0.1 GB, prefill chunk 1024, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature (`--default-temperature 0`). The 128K KV cache (2.0 GB) leaves T0 92 of 256 experts per layer (plus layers 0-1 complete); a smaller `--max-ctx` gives T0 more room (8K: 125 per layer), and for longer contexts add `Q4_KV_CPU=1` (below). `--slots 4` works as on Linux.
 
 ### Performance (Arc B390 laptop, 32 GB LPDDR5x, int4 group 32)
 
@@ -188,12 +188,12 @@ With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K
 
 | Prompt | Mode | TTFT | TPOT | T0 (resident experts per layer) |
 |---|---|---:|---:|---|
-| 1K (1020 tokens) | plain | 2.32 s | **60.0 ms** (16.7 tok/s) | 137 / 256 = 54% (9.70 GB) |
-| 1K | MTP k=2 + prompt lookup | 2.48 s | **40.5 ms** (24.7 tok/s) | 131 / 256 = 51% (9.50 GB) |
-| 4K (4094 tokens) | plain | 5.23 s | **62.6 ms** (16.0 tok/s) | 137 / 256 = 54% (9.70 GB) |
-| 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms** (21.6 tok/s) | 131 / 256 = 51% (9.50 GB) |
+| 1K (1020 tokens) | plain | 2.37 s | **58.7 ms** (17.0 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
+| 1K | MTP k=2 + prompt lookup | 2.54 s | **39.2 ms** (25.5 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
+| 4K (4094 tokens) | plain | 5.27 s | **61.3 ms** (16.3 tok/s) | 130 / 256 = 51%, layers 0-1 all 256 |
+| 4K | MTP k=2 + prompt lookup | 5.58 s | **43.8 ms** (22.8 tok/s) | 125 / 256 = 49%, layers 0-1 all 256 |
 
-For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms).
+For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.68 s** (TPOT then 67.6 ms; measured before the prefetch and cache changes above).
 
 **Configuration of these runs:**
 
@@ -201,13 +201,13 @@ For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_
 |---|---|
 | Variables | `Q4_OFFLOAD=1` (T1 2.5 GB and GPU margin 0.1 GB are its defaults), `--prefill 1024`, `q4rt decode`'s 8192-position context; plain rows add `Q4_MTP=0 Q4_LOOKUP=0`, MTP rows `--mtp 2` |
 | T0 | sized at startup from the GPU budget (Level Zero reports 17.68 GB, 17.30 GB in use after loading), ranked by a heat file recorded with `Q4_EXPERT_HEAT_OUT` on 12 mixed prompts (code, English and Chinese prose, Q&A) |
-| T1 | 1412 slots, 2.50 GB |
-| Prefetch | top 12 predicted experts of the next layer, 4 I/O threads |
+| T1 | 1412 slots, 2.50 GB, ARC replacement (prompt chunks treated as scans) |
+| Prefetch | per row (decode, and every row of an MTP verify or a batch) the top 12 predicted experts of the next layer and the top 4 of the one after it; the MTP layer from a per-token memo; reads a layer waits for go before queued prefetches; 4 I/O threads |
 | Prefill | layer-grouped (each cold expert read once per prompt), PLE rows read in the background |
 | KV cache | 8-bit (KV8, the default with the offload) on the GPU, 0.12 GB for the 8192-position context |
 | MTP | k=2 with prompt-lookup drafts and the calibrated step policy; acceptance 0.80 (1K) / 0.73 (4K) |
 | Off | vision tower, CPU split (no gain: CPU and GPU share the memory bus), `Q4_KV_CPU` |
-| Expert sources (1K plain decode) | T0 73.9%, prefetched 13.4%, T1 9.9%, read while the layer waited 2.8% (0.7 experts per token) |
+| Waiting for reads (decode phase, 1K plain) | 4.3 expert reads per token at the handoff, 5.9 ms per token; none in layers 0-1 |
 
 The default GPU margin of 0.1 GB leaves little headroom below the GPU limit; set `Q4_GPU_MARGIN_GB=0.2` or more if other programs use the GPU.
 
@@ -241,7 +241,12 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 | `Q4_EXPERT_GPU_RATIO` | auto | Fraction of experts in T0 (0–1); by default the largest that fits the budget |
 | `Q4_GPU_MARGIN_GB` | 0.1 | GPU memory left free when sizing T0 (raise it when other programs use the GPU) |
 | `Q4_EXPERT_CACHE_GB` | 2.5 | T1 slot cache size (1.5 gives a faster TTFT, ~2 ms/token slower decode) |
-| `Q4_EXPERT_PREFETCH` | 12 | Experts predicted and prefetched for the next layer |
+| `Q4_EXPERT_PREFETCH` | 12 | Experts predicted and prefetched per row for the next layer |
+| `Q4_EXPERT_PREFETCH2` | 4 | Experts predicted and prefetched per row for the layer after it |
+| `Q4_EXPERT_PREFETCH_ROWS` | 2 | MTP verify / batch lists: rows' worth of merged candidates read per layer |
+| `Q4_EXPERT_CACHE_POLICY` | arc | T1 replacement: `arc` or `lru` |
+| `Q4_EXPERT_T0_FULL` | 2 | First layers whose experts are all in T0 (fewer when the budget is small) |
+| `Q4_EXPERT_TOKEN_MEMO=0` | on | Turn off the per-token memo that prefetches the first layers' and the MTP layer's experts |
 | `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
 | `Q4_EXPERT_FILE` | next to the model | Path of the expert file |
 | `Q4_EXPERT_HEAT` / `Q4_EXPERT_HEAT_OUT` | `q4rt_expert_heat.bin` next to the expert file | Heat file used to rank T0 / written after a `decode` run |

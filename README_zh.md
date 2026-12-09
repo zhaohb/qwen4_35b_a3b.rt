@@ -149,8 +149,8 @@ qwen4_35b_a3b.rt/
 
 Windows 11 的 Panther Lake 笔记本上，GPU 只能看到一部分系统内存（32 GB 的机器约 16.5 GiB），放不下 24.9 GB 的 int4 权重。设置 `Q4_OFFLOAD=1` 后，稠密权重、int8 lm_head 和 KV cache 留在 GPU 上，路由专家分成三层：
 
-- **T0：** 每层最常用的专家，常驻 GPU。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
-- **T1：** 其余专家的槽位缓存，默认 2.5 GB。
+- **T0：** 每层最常用的专家常驻 GPU，前两层（前面没有层可以用来预测）的专家全部常驻。大小在启动时按 GPU 预算算出（Level Zero 全局内存和 DXGI 预算，减去其他占用和余量），专家按热度文件排序。
+- **T1：** 其余专家的槽位缓存，默认 2.5 GB，用 ARC 管理（最近列表 + 频率列表），反复使用的专家不会被一次性的预取和 prompt 扫描挤掉。
 - **T2：** 磁盘上的专家文件（`q4rt_experts_int4.bin`，含 MTP 层共 18.6 GB），用无缓冲 I/O 读取，页缓存不增长。
 
 MoE kernel 通过每层一张地址表读专家，所以输出与全常驻路径**逐字节一致**，变的只是权重存放的位置。decode 时每层的路由结果交给一个主机线程，由它填地址表，并预取下一层预测会用到的专家；prefill 按层处理所有 chunk，每个冷专家每个 prompt 只读一次。offload 下 MTP、prompt lookup 和多 slot 批处理都能用。只支持 int4 checkpoint（FP8 专家大一倍）。
@@ -179,7 +179,7 @@ set Q4_OFFLOAD=1
 target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port 8000
 ```
 
-设置 `Q4_OFFLOAD=1` 后，server 的默认值就是实测最优的配置：**128K 上下文**（`--max-ctx 131072`，8-bit KV）、T1 2.5 GB、GPU 余量 0.1 GB、prefill chunk 1024、MTP k=2 + prompt lookup，请求未指定 temperature 时按 greedy 处理（`--default-temperature 0`）。128K 的 KV cache（2.0 GB）让 T0 降到每层 96/256 个专家；`--max-ctx` 设小一些 T0 会更大（8K 时每层 128 个），更长的上下文请加 `Q4_KV_CPU=1`（见下）。`--slots 4` 与 Linux 上用法相同。
+设置 `Q4_OFFLOAD=1` 后，server 的默认值就是实测最优的配置：**128K 上下文**（`--max-ctx 131072`，8-bit KV）、T1 2.5 GB、GPU 余量 0.1 GB、prefill chunk 1024、MTP k=2 + prompt lookup，请求未指定 temperature 时按 greedy 处理（`--default-temperature 0`）。128K 的 KV cache（2.0 GB）让 T0 降到每层 92/256 个专家（另加第 0、1 层全部常驻）；`--max-ctx` 设小一些 T0 会更大（8K 时每层 125 个），更长的上下文请加 `Q4_KV_CPU=1`（见下）。`--slots 4` 与 Linux 上用法相同。
 
 ### 性能（Arc B390 笔记本，32 GB LPDDR5x，int4 group 32）
 
@@ -187,12 +187,12 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 
 | Prompt | 模式 | TTFT | TPOT | T0（每层常驻专家） |
 |---|---|---:|---:|---|
-| 1K（1020 token） | 普通 | 2.32 s | **60.0 ms**（16.7 tok/s） | 137 / 256 = 54%（9.70 GB） |
-| 1K | MTP k=2 + prompt lookup | 2.48 s | **40.5 ms**（24.7 tok/s） | 131 / 256 = 51%（9.50 GB） |
-| 4K（4094 token） | 普通 | 5.23 s | **62.6 ms**（16.0 tok/s） | 137 / 256 = 54%（9.70 GB） |
-| 4K | MTP k=2 + prompt lookup | 5.51 s | **46.3 ms**（21.6 tok/s） | 131 / 256 = 51%（9.50 GB） |
+| 1K（1020 token） | 普通 | 2.37 s | **58.7 ms**（17.0 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
+| 1K | MTP k=2 + prompt lookup | 2.54 s | **39.2 ms**（25.5 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
+| 4K（4094 token） | 普通 | 5.27 s | **61.3 ms**（16.3 tok/s） | 130 / 256 = 51%，第 0、1 层全部 256 个 |
+| 4K | MTP k=2 + prompt lookup | 5.58 s | **43.8 ms**（22.8 tok/s） | 125 / 256 = 49%，第 0、1 层全部 256 个 |
 
-长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms）。
+长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.68 s**（此时 TPOT 为 67.6 ms；这是上面这些预取和缓存改动之前测的）。
 
 **这些测试的配置：**
 
@@ -200,13 +200,13 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 |---|---|
 | 变量 | `Q4_OFFLOAD=1`（T1 2.5 GB 和 GPU 余量 0.1 GB 是它的默认值），`--prefill 1024`，`q4rt decode` 的 8192 位置上下文；普通模式另加 `Q4_MTP=0 Q4_LOOKUP=0`，MTP 模式加 `--mtp 2` |
 | T0 | 启动时按 GPU 预算自动计算（Level Zero 报告 17.68 GB，加载后用了 17.30 GB），按热度文件排序；热度文件用 `Q4_EXPERT_HEAT_OUT` 在 12 个混合 prompt（代码、中英文写作、问答）上统计 |
-| T1 | 1412 个槽位，2.50 GB |
-| 预取 | 下一层预测的前 12 个专家，4 个 I/O 线程 |
+| T1 | 1412 个槽位，2.50 GB，ARC 淘汰策略（prompt 的 chunk 按扫描处理） |
+| 预取 | 按行预测（decode，以及 MTP verify 和 batch 的每一行）：下一层的前 12 个和再下一层的前 4 个专家；MTP 层按 token 记忆表预取；交接要等的读盘排在预取前面；4 个 I/O 线程 |
 | Prefill | 按层分组（每个冷专家每个 prompt 只读一次），PLE 行在后台读取 |
 | KV cache | 8-bit（KV8，offload 下默认开启），放在 GPU 上，8192 位置的上下文占 0.12 GB |
 | MTP | k=2，开启 prompt lookup 和校准过的步数策略；接受率 0.80（1K）/ 0.73（4K） |
 | 关闭 | 视觉塔，CPU split（CPU 和 GPU 共用内存总线，没有收益），`Q4_KV_CPU` |
-| 专家来源（1K 普通 decode） | T0 73.9%，提前预取 13.4%，T1 9.9%，等待读盘 2.8%（每 token 0.7 个专家） |
+| 等待读盘（decode 阶段，1K 普通） | 每 token 交接时读盘 4.3 次，等待 5.9 ms；第 0、1 层没有缺页 |
 
 默认的 GPU 余量 0.1 GB 离 GPU 上限很近；如果还有其他程序在用 GPU，请设 `Q4_GPU_MARGIN_GB=0.2` 或更大。
 
@@ -240,7 +240,12 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 | `Q4_EXPERT_GPU_RATIO` | 自动 | T0 中专家的比例（0–1）；默认取预算能放下的最大值 |
 | `Q4_GPU_MARGIN_GB` | 0.1 | 计算 T0 时留出的 GPU 内存余量（有其他程序用 GPU 时调大） |
 | `Q4_EXPERT_CACHE_GB` | 2.5 | T1 槽位缓存大小（1.5 时 TTFT 更快，decode 慢约 2 ms/token） |
-| `Q4_EXPERT_PREFETCH` | 12 | 为下一层预测并预取的专家数 |
+| `Q4_EXPERT_PREFETCH` | 12 | 每行为下一层预测并预取的专家数 |
+| `Q4_EXPERT_PREFETCH2` | 4 | 每行为再下一层预测并预取的专家数 |
+| `Q4_EXPERT_PREFETCH_ROWS` | 2 | MTP verify / batch：每层最多读取几行的合并候选 |
+| `Q4_EXPERT_CACHE_POLICY` | arc | T1 淘汰策略：`arc` 或 `lru` |
+| `Q4_EXPERT_T0_FULL` | 2 | 专家全部放进 T0 的前几层（预算小时自动减少） |
+| `Q4_EXPERT_TOKEN_MEMO=0` | 开 | 关闭按 token 记忆、预取前两层和 MTP 层专家的功能 |
 | `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
 | `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |
 | `Q4_EXPERT_HEAT` / `Q4_EXPERT_HEAT_OUT` | 专家文件旁的 `q4rt_expert_heat.bin` | T0 排序用的热度文件 / `decode` 运行后写出的热度文件 |
