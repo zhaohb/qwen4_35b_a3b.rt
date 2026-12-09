@@ -300,6 +300,9 @@ impl<'g> Engine<'g> {
             unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), self.bufs["emb_stage"].ptr as *mut u8, row.len()) };
         }
         self.offload_prepare(false)?;
+        if let Some(o) = self.off.as_ref() {
+            o.begin_step(&[token], &[self.m.layers.len()]);
+        }
         // the MTP list runs without the CPU split (its split points belong to the decode list)
         let split = self.split.take();
         let r = (|| -> Result<()> {

@@ -712,6 +712,9 @@ impl<'g> Engine<'g> {
         let m = toks.len();
         self.ensure_grid(self.pos as usize + m - 1);
         self.prefill_host(toks)?;
+        if let Some(o) = self.off.as_ref() {
+            o.begin_step(toks, &[0, 1]);
+        }
         let replay = std::env::var("Q4_VERIFY_REPLAY").map_or(true, |v| v != "0") && self.prof_events.is_empty();
         self.prefill.as_ref().unwrap().nsnap.set(m as u32 - 1);
         self.verify_mode.set(true);
@@ -850,6 +853,9 @@ impl<'g> Engine<'g> {
         let slots: Vec<usize> = rows.iter().map(|r| r.0).collect();
         anyhow::ensure!(slots.iter().enumerate().all(|(i, s)| *s < self.nseq && !slots[..i].contains(s)), "batch rows need distinct sequence slots");
         self.prefill_host_rows(rows)?;
+        if let Some(o) = self.off.as_ref() {
+            o.begin_step(&rows.iter().map(|r| r.1).collect::<Vec<_>>(), &[0, 1]);
+        }
         self.prefill.as_ref().unwrap().nsnap.set(0);
         self.verify_mode.set(true);
         self.batch_logits.set(logits);

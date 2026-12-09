@@ -507,6 +507,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             }
             let pre = t0.elapsed().as_secs_f64();
             let pf_stats = eng.offload_stats();
+            let pf_layers = eng.offload_layer_stats();
             let mut out = vec![cur];
             let vprof = std::env::var("Q4_MTP_PROFILE").is_ok_and(|v| v == "1");
             if vprof {
@@ -606,6 +607,9 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
                 offload_report(&s, ids.len() + out.len());
                 if let Some(p) = pf_stats {
                     offload_report_decode(&s, &p, out.len());
+                    if let (Some(a), Some(b)) = (pf_layers.as_ref(), eng.offload_layer_stats()) {
+                        offload_report_layers(a, &b, out.len());
+                    }
                 }
             }
             return Ok(());
@@ -666,6 +670,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
         }
         let pre = t0.elapsed().as_secs_f64();
         let pf_stats = eng.offload_stats();
+        let pf_layers = eng.offload_layer_stats();
         eng.reset_split_stats();
         if profile {
             eng.enable_profiling()?;
@@ -684,6 +689,9 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             offload_report(&s, ids.len() + out.len());
             if let Some(p) = pf_stats {
                 offload_report_decode(&s, &p, out.len());
+                if let (Some(a), Some(b)) = (pf_layers.as_ref(), eng.offload_layer_stats()) {
+                    offload_report_layers(a, &b, out.len());
+                }
             }
             if let Ok(p) = std::env::var("Q4_EXPERT_HEAT_OUT") {
                 eng.offload_save_heat(Some(std::path::Path::new(&p)))?;
@@ -797,5 +805,20 @@ fn offload_report_decode(s: &runtime::offload::Stats, p: &runtime::offload::Stat
         "offload, decode only: expert uses T0 {:.1}%, T1 {:.1}%, prefetched {:.1}%, read at the handoff {:.1}% ({:.2} per token); {} prefetch reads ({:.0}% used); {:.2} s waiting for reads ({:.2} ms per token)",
         pc(t0), pc(t1), pc(pf), pc(miss), miss as f64 / toks.max(1) as f64, s.prefetched - p.prefetched,
         if s.prefetched > p.prefetched { 100.0 * pf as f64 / (s.prefetched - p.prefetched) as f64 } else { 0.0 }, s.stall_s - p.stall_s, (s.stall_s - p.stall_s) * 1e3 / toks.max(1) as f64
+    );
+}
+
+/// The decode phase's reads at the handoff per layer (`b` minus `a`, the counts at the end of the prefill): the
+/// layers with the most, and the share of the first layers (no earlier layer predicts them within a step).
+fn offload_report_layers(a: &[[u64; 4]], b: &[[u64; 4]], toks: usize) {
+    let miss: Vec<u64> = a.iter().zip(b).map(|(a, b)| b[3] - a[3]).collect();
+    let all = miss.iter().sum::<u64>().max(1) as f64;
+    let mut top: Vec<(usize, u64)> = miss.iter().copied().enumerate().collect();
+    top.sort_by_key(|v| std::cmp::Reverse(v.1));
+    let first: u64 = miss.iter().take(2).sum();
+    eprintln!(
+        "offload, decode only: reads at the handoff by layer (per token): {}; layers 0-1 {:.0}% of them",
+        top.iter().take(10).map(|(l, n)| format!("L{l} {:.2}", *n as f64 / toks.max(1) as f64)).collect::<Vec<_>>().join(", "),
+        100.0 * first as f64 / all
     );
 }

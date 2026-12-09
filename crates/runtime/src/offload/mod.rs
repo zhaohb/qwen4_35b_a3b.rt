@@ -10,8 +10,11 @@
 //! reads the k selected ids, makes them resident (misses read in parallel; prefetched ones usually already in) and
 //! writes their table entries, then signals. Then it predicts layers l + 1's and l + 2's experts from layer l's MoE
 //! input and starts reading the missing ones while the GPU runs on (behind the misses). Verify / batch lists (a few
-//! rows) do the same with every row's input. Chunks: the host syncs after the layer's routing and makes every expert
-//! of the chunk resident. Only addresses change: the outputs equal the all-resident run bit for bit.
+//! rows) do the same with every row's input. No earlier layer predicts a step's first layers (nor the MTP layer):
+//! for them a memo keeps the experts each token selected there last time, and the step's tokens (the next token, a
+//! verify's drafts, a batch's rows) are prefetched from it when the step starts ([`Offload::begin_step`]), before
+//! the GPU reaches those layers (Q4_EXPERT_TOKEN_MEMO=0: off). Chunks: the host syncs after the layer's routing and
+//! makes every expert of the chunk resident. Only addresses change: the outputs equal the all-resident run bit for bit.
 
 pub mod budget;
 mod cache;
@@ -75,6 +78,8 @@ pub struct Snapshot {
 const PUBLISH_S: f64 = 0.5;
 /// Lists of more rows (prompt chunks) are not predicted: their layers read every cold expert anyway.
 const MAX_PREDICT_ROWS: usize = 16;
+/// The first layers of a step, whose experts the token memo prefetches.
+const MEMO_LAYERS: [usize; 2] = [0, 1];
 
 pub struct Offload<'g> {
     pub nl: usize,
@@ -100,6 +105,11 @@ pub struct Offload<'g> {
     pf2_k: usize,
     /// Multi-row lists: at most this many rows' worth of candidates per layer are read.
     pf_rows: usize,
+    /// Token memo: (token, layer) -> the experts it selected there last (MEMO_LAYERS and the MTP layer); the
+    /// current step's tokens (one per row); the step was started by begin_step.
+    memo: Option<RefCell<std::collections::HashMap<(u32, u16), Vec<u8>>>>,
+    step_tokens: RefCell<Vec<u32>>,
+    stepped: Cell<bool>,
     predictor: predict::Predictor,
     pub ready: Vec<ze::Event<'g>>,
     pub done: Vec<ze::Event<'g>>,
@@ -162,6 +172,9 @@ impl<'g> Offload<'g> {
             pf_k,
             pf2_k,
             pf_rows,
+            memo: std::env::var("Q4_EXPERT_TOKEN_MEMO").map_or(true, |v| v != "0").then(Default::default),
+            step_tokens: RefCell::new(vec![]),
+            stepped: Cell::new(false),
             predictor: predict::Predictor::new(routers, ne, h),
             ready,
             done,
@@ -204,14 +217,22 @@ impl<'g> Offload<'g> {
         if let Some(a) = crate::kvcpu::avail_phys() {
             free = free.min(a.saturating_sub(2 << 30));
         }
-        let fit = (free / (nl * self.rec) as u64) as usize;
+        // Q4_EXPERT_T0_FULL (2): the first layers whose experts are all resident (no earlier layer predicts them;
+        // they had the most reads at the handoff), fewer if the other layers would get under 32 experts each
+        let recs = (free / self.rec as u64) as usize;
+        let fit_with = |full: usize| recs.saturating_sub(full * ne) / (nl - full).max(1);
+        let mut full = std::env::var("Q4_EXPERT_T0_FULL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).min(nl.saturating_sub(1));
+        while full > 0 && fit_with(full) < 32 {
+            full -= 1;
+        }
+        let fit = fit_with(full);
         let n0 = match std::env::var("Q4_EXPERT_GPU_RATIO").ok().and_then(|v| v.parse::<f64>().ok()) {
             Some(r) => (ne as f64 * r).floor() as usize,
             None => fit,
         }
         .min(ne);
         let s = std::time::Instant::now();
-        let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if l < nl { n0 } else { 0 }].to_vec()).collect();
+        let ids: Vec<Vec<usize>> = self.order.iter().enumerate().map(|(l, o)| o[..if l < full { ne } else if l < nl { n0 } else { 0 }].to_vec()).collect();
         self.cache.borrow_mut().load_t0(self.gpu, &ids)?;
         self.cold.set(ne - n0);
         self.t0_done.set(true);
@@ -227,6 +248,9 @@ impl<'g> Offload<'g> {
             (reserve + margin) as f64 / 1e9,
             if n0 > fit { " (Q4_EXPERT_GPU_RATIO over the budget: may fail with out of device memory)" } else { "" }
         );
+        if full > 0 {
+            eprintln!("offload: T0 holds every expert of the first {full} layer(s)");
+        }
         Ok(())
     }
 
@@ -266,7 +290,8 @@ impl<'g> Offload<'g> {
         let mut wait = vec![];
         {
             let mut c = self.cache.borrow_mut();
-            if l == 0 {
+            // (begin_step may have started this step already)
+            if l == 0 && !self.stepped.replace(false) {
                 c.next_step();
             }
             c.scan = rows > MAX_PREDICT_ROWS;
@@ -365,11 +390,54 @@ impl<'g> Offload<'g> {
         } else {
             vec![]
         };
-        let r = self.ensure_rows(l, sel, m);
+        let r = self.ensure_rows(l, sel.iter().copied(), m);
         done.host_signal()?;
         r?;
+        self.remember(l, &sel, k);
         self.prefetch_ahead(l, &xs);
         Ok(())
+    }
+
+    /// Starts a step of `tokens` (one per row) whose handoffs cover `layers`: the experts the memo has for them in
+    /// those layers (MEMO_LAYERS, or the MTP layer for an MTP step) are prefetched now. A step from layer 0 starts
+    /// the cache's step here, so the prefetched slots count as this step's.
+    pub fn begin_step(&self, tokens: &[u32], layers: &[usize]) {
+        let Some(memo) = self.memo.as_ref() else { return };
+        *self.step_tokens.borrow_mut() = tokens.to_vec();
+        let mut c = self.cache.borrow_mut();
+        let from0 = layers.contains(&0);
+        if from0 {
+            c.next_step();
+            self.stepped.set(true);
+        }
+        let memo = memo.borrow();
+        for &l1 in layers.iter().filter(|&&l1| l1 < self.nl) {
+            let mut seen = [false; 256];
+            let mut cand = vec![];
+            for e in tokens.iter().filter_map(|&t| memo.get(&(t, l1 as u16))).flatten() {
+                if !std::mem::replace(&mut seen[*e as usize], true) {
+                    cand.push(*e as usize);
+                }
+            }
+            c.prefetch(l1, &cand, if from0 { 0 } else { l1 });
+        }
+    }
+
+    /// The memo learns the experts the step's rows selected in layer `l` (`sel`: `k` per row), for MEMO_LAYERS and
+    /// the MTP layer, when the rows are the step's tokens.
+    fn remember(&self, l: usize, sel: &[u32], k: usize) {
+        let Some(memo) = self.memo.as_ref() else { return };
+        if !(MEMO_LAYERS.contains(&l) || l == self.nt) || k == 0 {
+            return;
+        }
+        let toks = self.step_tokens.borrow();
+        if toks.len() * k != sel.len() {
+            return;
+        }
+        let mut memo = memo.borrow_mut();
+        for (t, ids) in toks.iter().zip(sel.chunks_exact(k)) {
+            memo.insert((*t, l as u16), ids.iter().map(|&e| e.min(255) as u8).collect());
+        }
     }
 
     /// Layer `l`'s handoff predicts and prefetches (some prefetch is on and a later layer exists).
@@ -420,12 +488,14 @@ impl<'g> Offload<'g> {
         // release the GPU even on an error (the step then fails after the fence)
         done.host_signal()?;
         r?;
+        self.remember(l, &sel[..k], k);
         self.prefetch_ahead(l, &xs);
         Ok(())
     }
 
     /// Resets the handoff events after the step's fence.
     pub fn reset_events(&self) -> Result<()> {
+        self.step_tokens.borrow_mut().clear();
         for e in self.ready.iter().chain(self.done.iter()) {
             e.host_reset()?;
         }
@@ -440,5 +510,10 @@ impl<'g> Offload<'g> {
 
     pub fn stats(&self) -> Stats {
         self.cache.borrow().stats
+    }
+
+    /// Per layer: uses served from T0, T1, a prefetched slot, a read at the handoff.
+    pub fn layer_stats(&self) -> Vec<[u64; 4]> {
+        self.cache.borrow().layer_stats.clone()
     }
 }

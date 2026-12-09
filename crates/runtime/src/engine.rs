@@ -850,6 +850,11 @@ impl<'g> Engine<'g> {
         self.off.as_ref().map(|o| o.stats())
     }
 
+    /// MoE offload: per layer the uses served from T0, T1, a prefetched slot, a read at the handoff.
+    pub fn offload_layer_stats(&self) -> Option<Vec<[u64; 4]>> {
+        self.off.as_ref().map(|o| o.layer_stats())
+    }
+
     /// The BF16 embedding row of `token` when the embedding is in process memory.
     fn emb_row(&self, token: u32) -> Option<&[u8]> {
         let h2 = self.m.cfg.hidden_size as usize * 2;
@@ -1332,6 +1337,9 @@ impl<'g> Engine<'g> {
             }
             let ids: Vec<u64> = (0..16).collect();
             self.bufs.get_mut("ple_ids").unwrap().as_slice_mut::<u64>()[..16].copy_from_slice(&ids);
+        }
+        if let Some(o) = self.off.as_ref() {
+            o.begin_step(&[token], &[0, 1]);
         }
 
         if self.replay {
