@@ -1999,7 +1999,7 @@ impl<'g> Engine<'g> {
                 } else {
                     self.list.host_sync()?;
                     let all = unsafe { std::slice::from_raw_parts(ids, m * stride) };
-                    o.ensure_all(l, (0..m).flat_map(|t| (0..k as usize).map(move |j| u32::from_le_bytes(all[t * stride + 4 * j..t * stride + 4 * j + 4].try_into().unwrap()))))?;
+                    o.ensure_rows(l, (0..m).flat_map(|t| (0..k as usize).map(move |j| u32::from_le_bytes(all[t * stride + 4 * j..t * stride + 4 * j + 4].try_into().unwrap()))), m as usize)?;
                     // the next layer of the group: its cold experts read while this layer runs (only when the chunk
                     // uses most experts: a short prompt would read experts it never uses)
                     if (l + 1) % o.prefill_group() != 0 && l + 1 < o.nt && m * k as usize >= 2 * ne as usize {

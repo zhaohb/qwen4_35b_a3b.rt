@@ -243,7 +243,10 @@ impl<'g> Offload<'g> {
     pub fn prefetch_layer(&self, l1: usize, l: usize) {
         if l1 < self.nl {
             let all: Vec<usize> = (0..self.ne).collect();
-            self.cache.borrow_mut().prefetch(l1, &all, l);
+            let mut c = self.cache.borrow_mut();
+            c.scan = true;
+            c.prefetch(l1, &all, l);
+            c.scan = false;
         }
     }
 
@@ -255,13 +258,21 @@ impl<'g> Offload<'g> {
     /// Makes layer `l`'s experts `ids` resident and their table entries current, waiting for their reads. Layer 0
     /// starts a new step (a token or a chunk).
     pub fn ensure_all(&self, l: usize, ids: impl IntoIterator<Item = u32>) -> Result<()> {
+        self.ensure_rows(l, ids, 1)
+    }
+
+    /// [`Offload::ensure_all`] for the ids of `rows` rows (a prompt chunk's is a scan of the cache).
+    pub fn ensure_rows(&self, l: usize, ids: impl IntoIterator<Item = u32>, rows: usize) -> Result<()> {
         let mut wait = vec![];
         {
             let mut c = self.cache.borrow_mut();
             if l == 0 {
                 c.next_step();
             }
-            c.resolve(l, ids, &mut wait)?;
+            c.scan = rows > MAX_PREDICT_ROWS;
+            let r = c.resolve(l, ids, &mut wait);
+            c.scan = false;
+            r?;
         }
         if !wait.is_empty() {
             let t = std::time::Instant::now();
@@ -354,7 +365,7 @@ impl<'g> Offload<'g> {
         } else {
             vec![]
         };
-        let r = self.ensure_all(l, sel);
+        let r = self.ensure_rows(l, sel, m);
         done.host_signal()?;
         r?;
         self.prefetch_ahead(l, &xs);
