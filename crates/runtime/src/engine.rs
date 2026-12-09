@@ -209,6 +209,20 @@ impl<'g> Engine<'g> {
         anyhow::ensure!(nseq >= 1, "at least one sequence slot");
         let c = &m.cfg;
         let kv8 = kv8();
+        // where the KV cache lives, once per process: by default CPU memory with the MoE offload at 32K+ contexts
+        // (its 8-bit cells' GPU budget then goes to T0: 128K, 2 GB, gave 92 -> 117 experts per layer and 5-11%
+        // faster decode), when the stores fit the free physical memory
+        let _ = KV_MODE.get_or_init(|| {
+            let n_attn = m.layers.iter().filter(|k| **k == LayerKind::Attn).count();
+            let need = 2 * (n_attn + 1) * nseq * max_ctx * c.num_key_value_heads as usize * kv_row_bytes(c.head_dim as usize);
+            let fits = crate::kvcpu::avail_phys().is_none_or(|a| (need as u64) + (4u64 << 30) <= a);
+            let auto = w.offload.is_some() && kv8 && max_ctx >= 32768 && fits;
+            let mode = env_kv_mode(auto);
+            if auto && mode != KvMode::Gpu && std::env::var("Q4_KV_CPU").is_err() {
+                eprintln!("offload: KV cache in CPU memory ({:.2} GB for {max_ctx} positions; the default at 32K+ contexts, Q4_KV_CPU=0 keeps it on the GPU)", need as f64 / 1e9);
+            }
+            mode
+        });
         let module = match (kv8, kv_cpu_mode()) {
             (_, KvMode::Cpu | KvMode::CpuCheck) => gpu.module(kernels::QWEN4_DECODE_KV8_RING, "qwen4_decode_kv8_ring")?,
             (true, _) => gpu.module(kernels::QWEN4_DECODE_KV8, "qwen4_decode_kv8")?,
@@ -1827,8 +1841,9 @@ pub(crate) fn ikraw_alloc<'g>(gpu: &'g Gpu, nseq: usize, max_ctx: usize) -> Resu
     })
 }
 
-/// Where the attention KV cache lives: GPU memory (default), CPU memory (Q4_KV_CPU=1), or CPU memory checked
-/// against a kept GPU copy (Q4_KV_CPU_CHECK=1 with Q4_KV_CPU=1).
+/// Where the attention KV cache lives: GPU memory, CPU memory, or CPU memory checked against a kept GPU copy
+/// (Q4_KV_CPU_CHECK=1). Q4_KV_CPU=1 / 0 forces CPU / GPU memory; else the first engine decides (CPU memory with the
+/// MoE offload at 32K+ contexts, see Engine::new_seqs).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KvMode {
     Gpu,
@@ -1837,7 +1852,19 @@ pub(crate) enum KvMode {
 }
 
 pub(crate) fn kv_cpu_mode() -> KvMode {
-    if !std::env::var("Q4_KV_CPU").is_ok_and(|v| v == "1") {
+    KV_MODE.get().copied().unwrap_or_else(|| env_kv_mode(false))
+}
+
+static KV_MODE: std::sync::OnceLock<KvMode> = std::sync::OnceLock::new();
+
+/// The KV mode from Q4_KV_CPU (1 / 0), else CPU memory when `auto_cpu`.
+fn env_kv_mode(auto_cpu: bool) -> KvMode {
+    let cpu = match std::env::var("Q4_KV_CPU").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => auto_cpu,
+    };
+    if !cpu {
         KvMode::Gpu
     } else if std::env::var("Q4_KV_CPU_CHECK").is_ok_and(|v| v == "1") {
         KvMode::CpuCheck
