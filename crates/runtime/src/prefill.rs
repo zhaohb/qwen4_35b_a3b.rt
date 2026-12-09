@@ -45,8 +45,9 @@ pub(crate) enum VJob {
     SkM { w: *const u16, x: *const u16, ldx: usize, part: *mut f32, ldp: usize, n: usize, s: usize, k: usize, r0: usize, r1: usize, m: usize },
     Head { x: *const u16, ldx: usize, k: usize, r0: usize, m: usize, bv: *mut f32, bi: *mut u32, ldb: usize, slot: usize },
     Shared { wgu: *const u16, wdn: *const u16, x: *const u16, ldx: usize, out: *mut u16, ldo: usize, m: usize },
-    /// MoE offload handoff of layer l (after the rows' routing): every row's `k` ids at `ids + t * stride` resident.
-    Offload { l: usize, ids: *const u8, stride: usize, m: usize, k: usize },
+    /// MoE offload handoff of layer l (after the rows' routing): every row's `k` ids at `ids + t * stride` resident;
+    /// the rows' MoE input (bf16 [h]) at `x + t * ldx` (the prediction of the next layers' experts).
+    Offload { l: usize, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize },
 }
 
 /// CPU+GPU split of verify chunks (P8): GPU signals x-ready (event 2i), computes its rows, waits for the CPU
@@ -625,9 +626,9 @@ impl<'g> Engine<'g> {
             let t1 = std::time::Instant::now();
             let kind = match job { VJob::Bf16M { .. } => "bf16m", VJob::SkM { .. } => "skm", VJob::Head { .. } => "head", VJob::Shared { .. } => "shared", VJob::Offload { .. } => "offload" };
             match *job {
-                VJob::Offload { l, ids, stride, m, k } => {
+                VJob::Offload { l, ids, stride, m, k, x, ldx } => {
                     // signals the point itself (also on an error)
-                    self.off.as_ref().unwrap().serve_rows_layer(l, ids, stride, m, k, &vs.events[2 * i + 1])?;
+                    self.off.as_ref().unwrap().serve_rows_layer(l, ids, stride, m, k, x, ldx, &vs.events[2 * i + 1])?;
                     let e = vs.stats.entry(kind).or_insert((0, 0.0, 0.0));
                     e.0 += 1;
                     e.1 += (t1 - t0).as_secs_f64();
@@ -1985,10 +1986,11 @@ impl<'g> Engine<'g> {
             if let Some(o) = off {
                 // the experts the rows' routing selected, resident before the expert kernels read the table: replayed
                 // (verify / batch) a handoff (a verify split point when that split exists), eager a host sync
-                let (b, stride) = &self.prefill.as_ref().unwrap().bufs["ids"];
-                let (ids, stride) = (b.ptr as *const u8, *stride);
+                let pf = self.prefill.as_ref().unwrap();
+                let ((b, stride), (xb, ldx)) = (&pf.bufs["ids"], &pf.bufs["mixed"]);
+                let (ids, stride, x, ldx) = (b.ptr as *const u8, *stride, xb.ptr as *const u8, *ldx);
                 if self.recording.get() {
-                    let hand = match self.vpoint(VJob::Offload { l, ids, stride, m, k: k as usize }) {
+                    let hand = match self.vpoint(VJob::Offload { l, ids, stride, m, k: k as usize, x, ldx }) {
                         Some(ev) => ev,
                         None => (&o.ready[l], &o.done[l]),
                     };

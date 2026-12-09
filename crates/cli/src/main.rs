@@ -506,6 +506,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
                 }
             }
             let pre = t0.elapsed().as_secs_f64();
+            let pf_stats = eng.offload_stats();
             let mut out = vec![cur];
             let vprof = std::env::var("Q4_MTP_PROFILE").is_ok_and(|v| v == "1");
             if vprof {
@@ -601,6 +602,12 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             println!("{}", tok.decode(&out));
             eprintln!("prompt {} tokens {:.2} s; MTP k={mtp_k}: {} tokens in {steps} verify steps, accepted {accepted}/{} drafts ({:.3}), {:.1} ms/token",
                 ids.len(), pre, out.len(), drafted, accepted as f64 / drafted.max(1) as f64, dec * 1e3 / (out.len().max(2) - 1) as f64);
+            if let Some(s) = eng.offload_stats() {
+                offload_report(&s, ids.len() + out.len());
+                if let Some(p) = pf_stats {
+                    offload_report_decode(&s, &p, out.len());
+                }
+            }
             return Ok(());
         }
         if mtp_measure {
@@ -658,6 +665,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             }
         }
         let pre = t0.elapsed().as_secs_f64();
+        let pf_stats = eng.offload_stats();
         eng.reset_split_stats();
         if profile {
             eng.enable_profiling()?;
@@ -673,12 +681,10 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
         println!("{}", tok.decode(&out));
         eprintln!("prompt {} tokens {:.2} s ({:.1} ms/token eager), generated {} tokens {:.1} ms/token", ids.len(), pre, pre * 1e3 / ids.len() as f64, out.len(), dec * 1e3 / (out.len().max(2) - 1) as f64);
         if let Some(s) = eng.offload_stats() {
-            let all = (s.t0 + s.t1 + s.pf_hit + s.miss).max(1) as f64;
-            let pc = |v: u64| 100.0 * v as f64 / all;
-            eprintln!(
-                "offload: expert uses T0 {:.1}%, T1 {:.1}%, prefetched {:.1}%, read at the handoff {:.1}% ({:.1} per token); {} prefetch reads ({:.0}% used); {:.2} s waiting for reads",
-                pc(s.t0), pc(s.t1), pc(s.pf_hit), pc(s.miss), s.miss as f64 / (ids.len() + out.len()) as f64, s.prefetched, 100.0 * s.pf_hit as f64 / s.prefetched.max(1) as f64, s.stall_s
-            );
+            offload_report(&s, ids.len() + out.len());
+            if let Some(p) = pf_stats {
+                offload_report_decode(&s, &p, out.len());
+            }
             if let Ok(p) = std::env::var("Q4_EXPERT_HEAT_OUT") {
                 eng.offload_save_heat(Some(std::path::Path::new(&p)))?;
             }
@@ -770,4 +776,26 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             "transformers_bf16_vs_fp32": stat(&d_b32), "engine_vs_transformers_bf16": stat(&d_eb)}}));
     }
     Ok(())
+}
+
+/// The MoE offload's expert sources over a decode run of `toks` tokens (prompt and generated).
+fn offload_report(s: &runtime::offload::Stats, toks: usize) {
+    let all = (s.t0 + s.t1 + s.pf_hit + s.miss).max(1) as f64;
+    let pc = |v: u64| 100.0 * v as f64 / all;
+    eprintln!(
+        "offload: expert uses T0 {:.1}%, T1 {:.1}%, prefetched {:.1}%, read at the handoff {:.1}% ({:.1} per token); {} prefetch reads ({:.0}% used); {:.2} s waiting for reads",
+        pc(s.t0), pc(s.t1), pc(s.pf_hit), pc(s.miss), s.miss as f64 / toks.max(1) as f64, s.prefetched, 100.0 * s.pf_hit as f64 / s.prefetched.max(1) as f64, s.stall_s
+    );
+}
+
+/// The expert sources of the decode phase alone: `s` minus the stats `p` at the end of the prefill.
+fn offload_report_decode(s: &runtime::offload::Stats, p: &runtime::offload::Stats, toks: usize) {
+    let (t0, t1, pf, miss) = (s.t0 - p.t0, s.t1 - p.t1, s.pf_hit - p.pf_hit, s.miss - p.miss);
+    let all = (t0 + t1 + pf + miss).max(1) as f64;
+    let pc = |v: u64| 100.0 * v as f64 / all;
+    eprintln!(
+        "offload, decode only: expert uses T0 {:.1}%, T1 {:.1}%, prefetched {:.1}%, read at the handoff {:.1}% ({:.2} per token); {} prefetch reads ({:.0}% used); {:.2} s waiting for reads ({:.2} ms per token)",
+        pc(t0), pc(t1), pc(pf), pc(miss), miss as f64 / toks.max(1) as f64, s.prefetched - p.prefetched,
+        if s.prefetched > p.prefetched { 100.0 * pf as f64 / (s.prefetched - p.prefetched) as f64 } else { 0.0 }, s.stall_s - p.stall_s, (s.stall_s - p.stall_s) * 1e3 / toks.max(1) as f64
+    );
 }

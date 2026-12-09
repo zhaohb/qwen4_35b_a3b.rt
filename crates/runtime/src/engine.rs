@@ -811,8 +811,9 @@ impl<'g> Engine<'g> {
                 let r = match rows {
                     Rows::Decode => off.serve_layer(l, &self.bufs["ids"], &self.bufs["mixed"], k, &off.done[l]),
                     Rows::Chunk(m) => {
-                        let (b, stride) = &self.prefill.as_ref().unwrap().bufs["ids"];
-                        off.serve_rows_layer(l, b.ptr as *const u8, *stride, m, k, &off.done[l])
+                        let pf = self.prefill.as_ref().unwrap();
+                        let ((b, stride), (x, ldx)) = (&pf.bufs["ids"], &pf.bufs["mixed"]);
+                        off.serve_rows_layer(l, b.ptr as *const u8, *stride, m, k, x.ptr as *const u8, *ldx, &off.done[l])
                     }
                 };
                 if let Err(e) = r {

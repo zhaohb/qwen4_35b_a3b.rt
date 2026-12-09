@@ -94,7 +94,7 @@ impl<'g> Cache<'g> {
         let mut i = 0;
         for (l, ids) in ids.iter().enumerate() {
             for &e in ids {
-                reads.push(self.io.submit(unsafe { (t0.ptr as *mut u8).add(i * rec) }, ((l * ne + e) * rec) as u64, rec));
+                reads.push(self.io.submit(unsafe { (t0.ptr as *mut u8).add(i * rec) }, ((l * ne + e) * rec) as u64, rec, true));
                 self.t0_of[l][e] = i as u32;
                 i += 1;
             }
@@ -169,14 +169,15 @@ impl<'g> Cache<'g> {
         best
     }
 
-    /// Starts reading expert `e` of layer `l` into a slot layer `taker` may take, marked as used by layer `l`.
-    fn load(&mut self, l: usize, e: usize, taker: usize) -> Option<usize> {
+    /// Starts reading expert `e` of layer `l` into a slot layer `taker` may take, marked as used by layer `l`;
+    /// `urgent`: a handoff waits for it (read before queued prefetches).
+    fn load(&mut self, l: usize, e: usize, taker: usize, urgent: bool) -> Option<usize> {
         let i = self.pick(taker)?;
         if let Some(k) = self.slots[i].key.take() {
             self.t1_of.remove(&k);
         }
         let dst = unsafe { (self.t1.ptr as *mut u8).add(i * self.rec) };
-        let read = self.io.submit(dst, ((l * self.ne + e) * self.rec) as u64, self.rec);
+        let read = self.io.submit(dst, ((l * self.ne + e) * self.rec) as u64, self.rec, urgent);
         self.slots[i] = Slot { key: Some((l as u16, e as u16)), last: (self.step, l as u16), read: Some(read), pf: false };
         self.t1_of.insert((l as u16, e as u16), i as u32);
         Some(i)
@@ -218,7 +219,7 @@ impl<'g> Cache<'g> {
                     None => {
                         self.stats.miss += 1;
                         self.layer_stats[l][3] += 1;
-                        self.load(l, e, l).with_context(|| format!("offload: all {} T1 slots in use (layer {l})", self.slots.len()))?
+                        self.load(l, e, l, true).with_context(|| format!("offload: all {} T1 slots in use (layer {l})", self.slots.len()))?
                     }
                 };
                 if let Some(r) = self.slots[i].read.as_ref().filter(|r| r.pending()) {
@@ -243,7 +244,7 @@ impl<'g> Cache<'g> {
                 s.last = s.last.max((self.step, l1 as u16));
                 continue;
             }
-            let Some(i) = self.load(l1, e, l) else { break };
+            let Some(i) = self.load(l1, e, l, false) else { break };
             self.slots[i].pf = true;
             self.stats.prefetched += 1;
         }

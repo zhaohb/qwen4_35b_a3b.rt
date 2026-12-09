@@ -18,23 +18,33 @@ impl Predictor {
         self.routers.get(l).is_some_and(|&p| p != 0)
     }
 
-    /// Layer `l`'s `p` most likely experts for the input `x` (bf16 [h]), most likely first.
-    pub fn top(&self, l: usize, x: &[u16], p: usize) -> Vec<usize> {
+    /// Layer `l`'s `p` most likely experts for each input row of `xs` (f32 [h] each), most likely first; one pass
+    /// over the router rows for all of them.
+    pub fn top_rows(&self, l: usize, xs: &[Vec<f32>], p: usize) -> Vec<Vec<usize>> {
         let p = p.min(self.ne);
-        if p == 0 || x.len() < self.h {
-            return vec![];
+        if p == 0 || xs.iter().any(|x| x.len() < self.h) {
+            return vec![vec![]; xs.len()];
         }
-        let xf: Vec<f32> = x[..self.h].iter().map(|&v| bf(v)).collect();
         let w = unsafe { std::slice::from_raw_parts(self.routers[l] as *const u16, self.ne * self.h) };
-        let mut lg: Vec<(f32, usize)> = w.chunks_exact(self.h).map(dot).map(|f| f(&xf)).zip(0usize..).collect();
-        lg.select_nth_unstable_by(p - 1, |a, b| b.0.total_cmp(&a.0));
-        lg.truncate(p);
-        lg.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        lg.into_iter().map(|v| v.1).collect()
+        let mut lg: Vec<Vec<(f32, usize)>> = vec![Vec::with_capacity(self.ne); xs.len()];
+        for (e, row) in w.chunks_exact(self.h).enumerate() {
+            let d = dot(row);
+            for (t, x) in xs.iter().enumerate() {
+                lg[t].push((d(&x[..self.h]), e));
+            }
+        }
+        lg.into_iter()
+            .map(|mut v| {
+                v.select_nth_unstable_by(p - 1, |a, b| b.0.total_cmp(&a.0));
+                v.truncate(p);
+                v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                v.into_iter().map(|v| v.1).collect()
+            })
+            .collect()
     }
 }
 
-fn bf(v: u16) -> f32 {
+pub fn bf(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
 }
 

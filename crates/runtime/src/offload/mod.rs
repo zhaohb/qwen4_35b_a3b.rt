@@ -8,9 +8,10 @@
 //!
 //! Decode: after each layer's router the replayed list signals `ready[l]` (barrier) and waits for `done[l]`; the host
 //! reads the k selected ids, makes them resident (misses read in parallel; prefetched ones usually already in) and
-//! writes their table entries, then signals. Then it predicts layer l + 1's experts from layer l's MoE input and
-//! starts reading the missing ones while the GPU runs on. Chunks: the host syncs after the layer's routing and makes
-//! every expert of the chunk resident. Only addresses change: the outputs equal the all-resident run bit for bit.
+//! writes their table entries, then signals. Then it predicts layers l + 1's and l + 2's experts from layer l's MoE
+//! input and starts reading the missing ones while the GPU runs on (behind the misses). Verify / batch lists (a few
+//! rows) do the same with every row's input. Chunks: the host syncs after the layer's routing and makes every expert
+//! of the chunk resident. Only addresses change: the outputs equal the all-resident run bit for bit.
 
 pub mod budget;
 mod cache;
@@ -72,6 +73,8 @@ pub struct Snapshot {
 
 /// Seconds between published snapshots.
 const PUBLISH_S: f64 = 0.5;
+/// Lists of more rows (prompt chunks) are not predicted: their layers read every cold expert anyway.
+const MAX_PREDICT_ROWS: usize = 16;
 
 pub struct Offload<'g> {
     pub nl: usize,
@@ -92,8 +95,11 @@ pub struct Offload<'g> {
     monitor: std::sync::Arc<std::sync::Mutex<Snapshot>>,
     published: Cell<std::time::Instant>,
     h: usize,
-    /// Experts predicted per layer (0: no prefetch).
+    /// Experts predicted per row for the next layer and for the one after it (0: none).
     pf_k: usize,
+    pf2_k: usize,
+    /// Multi-row lists: at most this many rows' worth of candidates per layer are read.
+    pf_rows: usize,
     predictor: predict::Predictor,
     pub ready: Vec<ze::Event<'g>>,
     pub done: Vec<ze::Event<'g>>,
@@ -105,8 +111,9 @@ pub struct Offload<'g> {
 
 impl<'g> Offload<'g> {
     /// T1, the tables and the handoff events; T0 comes with [`Offload::prepare`], once the engine's other buffers
-    /// exist. Settings: Q4_EXPERT_CACHE_GB (T1, 2.5: holds the experts neighbouring tokens reuse; 1.5 decodes ~2 ms slower), Q4_EXPERT_PREFETCH (experts predicted per layer, 12; 0 = off),
-    /// Q4_EXPERT_IO_THREADS (4). `routers`: every layer's router rows (bf16 [ne][h], host-readable).
+    /// exist. Settings: Q4_EXPERT_CACHE_GB (T1, 2.5: holds the experts neighbouring tokens reuse; 1.5 decodes ~2 ms slower), Q4_EXPERT_PREFETCH (experts predicted per row for the next layer, 12; 0 = off),
+    /// Q4_EXPERT_PREFETCH2 (for the layer after it, 4), Q4_EXPERT_PREFETCH_ROWS (multi-row lists: rows' worth of
+    /// candidates per layer, 2), Q4_EXPERT_IO_THREADS (4). `routers`: every layer's router rows (bf16 [ne][h], host-readable).
     pub fn new(gpu: &'g Gpu, src: &OffloadSrc, routers: Vec<usize>, h: usize) -> Result<Offload<'g>> {
         let envf = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         let envu = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -114,6 +121,8 @@ impl<'g> Offload<'g> {
         anyhow::ensure!(routers.len() == nl, "offload: {} router pointers for {nl} layers", routers.len());
         let nslots = ((envf("Q4_EXPERT_CACHE_GB", 2.5) * 1e9) as usize / src.rec).max(64);
         let pf_k = envu("Q4_EXPERT_PREFETCH", 12).min(ne);
+        let pf2_k = envu("Q4_EXPERT_PREFETCH2", 4).min(ne);
+        let pf_rows = envu("Q4_EXPERT_PREFETCH_ROWS", 2).max(1);
         let threads = envu("Q4_EXPERT_IO_THREADS", 4);
         // T0 order: each layer's most used experts first (heat file), else the lowest ids
         let heat_path = store::heat_path(&src.path);
@@ -130,7 +139,7 @@ impl<'g> Offload<'g> {
         let verify = std::env::var("Q4_EXPERT_VERIFY").map_or(true, |v| v != "0");
         let io = io::Io::new(&src.path, threads, verify.then(|| (src.sums.clone(), src.rec)))?;
         let cache = cache::Cache::new(gpu, nl, ne, src.rec, nslots, io)?;
-        eprintln!("offload: T1 {nslots} slots ({:.2} GB), prefetch top {pf_k}, {threads} I/O threads; T0 by {} after the other buffers", cache.t1_bytes() as f64 / 1e9, if heat.is_some() { "heat" } else { "id" });
+        eprintln!("offload: T1 {nslots} slots ({:.2} GB), prefetch top {pf_k} + {pf2_k} two layers ahead, {threads} I/O threads; T0 by {} after the other buffers", cache.t1_bytes() as f64 / 1e9, if heat.is_some() { "heat" } else { "id" });
         let evp = gpu.event_pool((2 * nl) as u32, false)?;
         let ready = (0..nl).map(|i| evp.event(i as u32)).collect::<ze::Result<Vec<_>>>()?;
         let done = (0..nl).map(|i| evp.event((nl + i) as u32)).collect::<ze::Result<Vec<_>>>()?;
@@ -151,6 +160,8 @@ impl<'g> Offload<'g> {
             published: Cell::new(std::time::Instant::now()),
             h,
             pf_k,
+            pf2_k,
+            pf_rows,
             predictor: predict::Predictor::new(routers, ne, h),
             ready,
             done,
@@ -323,20 +334,67 @@ impl<'g> Offload<'g> {
 
     /// The handoffs of a replayed verify / batch list of `m` rows (row t's `k` ids at `ids + t * stride`), every
     /// backbone layer in order.
-    pub fn serve_rows(&self, ids: *const u8, stride: usize, m: usize, k: usize) -> Result<()> {
+    pub fn serve_rows(&self, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize) -> Result<()> {
         for l in 0..self.nt {
             self.wait_ready(l)?;
-            self.serve_rows_layer(l, ids, stride, m, k, &self.done[l])?;
+            self.serve_rows_layer(l, ids, stride, m, k, x, ldx, &self.done[l])?;
         }
         Ok(())
     }
 
-    /// One verify / batch handoff after layer `l`'s routing: every row's experts resident, then `done`.
-    pub fn serve_rows_layer(&self, l: usize, ids: *const u8, stride: usize, m: usize, k: usize, done: &ze::Event<'_>) -> Result<()> {
+    /// One verify / batch handoff after layer `l`'s routing: every row's experts resident, then `done`; then, for a
+    /// list of a few rows (verify, batch), the next layers' experts predicted from every row's MoE input (bf16 [h]
+    /// at `x + t * ldx`) are prefetched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn serve_rows_layer(&self, l: usize, ids: *const u8, stride: usize, m: usize, k: usize, x: *const u8, ldx: usize, done: &ze::Event<'_>) -> Result<()> {
         let sel: Vec<u32> = (0..m).flat_map(|t| (0..k).map(move |j| unsafe { *(ids.add(t * stride) as *const u32).add(j) })).collect();
+        // copied before the release: the GPU overwrites them in the next layer
+        let xs: Vec<Vec<f32>> = if self.predicts(l) && m <= MAX_PREDICT_ROWS && !x.is_null() {
+            (0..m).map(|t| self.row_f32(unsafe { x.add(t * ldx) })).collect()
+        } else {
+            vec![]
+        };
         let r = self.ensure_all(l, sel);
         done.host_signal()?;
-        r
+        r?;
+        self.prefetch_ahead(l, &xs);
+        Ok(())
+    }
+
+    /// Layer `l`'s handoff predicts and prefetches (some prefetch is on and a later layer exists).
+    fn predicts(&self, l: usize) -> bool {
+        self.pf_k + self.pf2_k > 0 && l + 1 < self.nl
+    }
+
+    /// A bf16 [h] row as f32.
+    fn row_f32(&self, p: *const u8) -> Vec<f32> {
+        unsafe { std::slice::from_raw_parts(p as *const u16, self.h) }.iter().map(|&v| predict::bf(v)).collect()
+    }
+
+    /// Starts reading the experts layer l + 1 (Q4_EXPERT_PREFETCH per row) and layer l + 2 (Q4_EXPERT_PREFETCH2 per
+    /// row, backbone layers only) will likely select, predicted from layer l's MoE input rows `xs`; the rows' lists
+    /// are merged by rank (every row's best first), at most Q4_EXPERT_PREFETCH_ROWS rows' worth per layer.
+    fn prefetch_ahead(&self, l: usize, xs: &[Vec<f32>]) {
+        if xs.is_empty() {
+            return;
+        }
+        for (l1, p, lim) in [(l + 1, self.pf_k, self.nl), (l + 2, self.pf2_k, self.nt)] {
+            if p == 0 || l1 >= lim || !self.predictor.has(l1) {
+                continue;
+            }
+            let tops = self.predictor.top_rows(l1, xs, p);
+            let mut seen = [false; 256];
+            let mut cand = vec![];
+            for r in 0..p {
+                for e in tops.iter().filter_map(|t| t.get(r).copied()) {
+                    if e < 256 && !std::mem::replace(&mut seen[e], true) {
+                        cand.push(e);
+                    }
+                }
+            }
+            cand.truncate(p * xs.len().min(self.pf_rows));
+            self.cache.borrow_mut().prefetch(l1, &cand, l);
+        }
     }
 
     /// One decode handoff after layer `l`'s router (its ids are in `ids`): make the `k` experts resident, signal
@@ -345,17 +403,13 @@ impl<'g> Offload<'g> {
     pub fn serve_layer(&self, l: usize, ids: &Buf<'_>, mixed: &Buf<'_>, k: usize, done: &ze::Event<'_>) -> Result<()> {
         let k = k.min(16);
         let sel: [u32; 16] = std::array::from_fn(|i| if i < k { unsafe { *(ids.ptr as *const u32).add(i) } } else { 0 });
-        let predict = self.pf_k > 0 && l + 1 < self.nl && self.predictor.has(l + 1);
         // copied before the release: the GPU overwrites it in the next layer
-        let x: Vec<u16> = if predict { unsafe { std::slice::from_raw_parts(mixed.ptr as *const u16, self.h) }.to_vec() } else { vec![] };
+        let xs = if self.predicts(l) { vec![self.row_f32(mixed.ptr as *const u8)] } else { vec![] };
         let r = self.ensure_all(l, sel[..k].iter().copied());
         // release the GPU even on an error (the step then fails after the fence)
         done.host_signal()?;
         r?;
-        if predict {
-            let cand = self.predictor.top(l + 1, &x, self.pf_k);
-            self.cache.borrow_mut().prefetch(l + 1, &cand, l);
-        }
+        self.prefetch_ahead(l, &xs);
         Ok(())
     }
 
