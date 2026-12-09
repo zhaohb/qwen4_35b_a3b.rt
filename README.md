@@ -197,6 +197,18 @@ With `Q4_OFFLOAD=1` the server's defaults are the best measured settings: **128K
 
 For the shortest TTFT on long prompts use `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` and `--prefill 2048`: 4K in **4.71 s** (TPOT then 64.5 ms). Best of 3 alternating runs per row, the same output in every run; the 8K rows are `q4rt decode`'s default context, the 128K rows the server's.
 
+**Skipping the experts not in memory (`Q4_EXPERT_SKIP_MISSING=1`, experiment, off by default, changes the output).** Same runs with the switch on; best of 2 runs, TTFT unchanged (prefill stays exact):
+
+| Prompt | Context | Plain | MTP k=2 + prompt lookup |
+|---|---|---:|---:|
+| 1K | 8K | **53.3 ms** (18.8 tok/s) | **30.6 ms** (32.7 tok/s) |
+| 4K | 8K | **56.4 ms** (17.7 tok/s) | **34.2 ms** (29.2 tok/s) |
+| 1K | 128K | **53.7 ms** (18.6 tok/s) | **31.8 ms** (31.4 tok/s) |
+| 4K | 128K | **57.5 ms** (17.4 tok/s) | **35.4 ms** (28.2 tok/s) |
+| Short prompt (haiku) | 8K | 50.3 ms (19.9 tok/s) | 32.0 ms (31.2 tok/s) |
+
+No decode step waits for the SSD: plain decode is 7–10% and MTP 20–22% faster than the exact path; MTP acceptance stays at 0.72–0.82. The text departs from the exact output after a few dozen tokens; the answers of the samples tried (summary, math, code) stay correct, but the quality has not been benchmarked. Through the server (128K, vision tower loaded, so T0 is smaller), short chats run at about 34–37 ms/token after warm-up.
+
 **Configuration of these runs:**
 
 | Item | Setting |
@@ -249,7 +261,7 @@ With the KV cache on the GPU, 256K still fits (about 80 ms/token, since T0 shrin
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 replacement: `arc` or `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | First layers whose experts are all in T0 (fewer when the budget is small) |
 | `Q4_EXPERT_T0_FULL_MTP=0` | on | With MTP, do not keep every expert of the MTP layer in T0 |
-| `Q4_EXPERT_SKIP_MISSING=1` | off | **Experiment, changes the output**: during decode / verify / batch, an expert that is not in T0 and has no completed T1 slot is skipped instead of read (it contributes 0 and the token's other routing weights are scaled by 1 / (1 − its weight)). No read waits; prompt prefill stays exact. Measured: 5–10% faster plain decode, 20% faster MTP; answers stay correct in the samples tried, but the text differs from the exact output |
+| `Q4_EXPERT_SKIP_MISSING=1` | off | **Experiment, changes the output**: during decode / verify / batch, an expert that is not in T0 and has no completed T1 slot is skipped instead of read (it contributes 0 and the token's other routing weights are scaled by 1 / (1 − its weight)). No read waits; prompt prefill stays exact. Measured: 7–10% faster plain decode, 20–22% faster MTP (see Performance); answers stay correct in the samples tried, but the text differs from the exact output |
 | `Q4_EXPERT_TOKEN_MEMO=0` | on | Turn off the per-token memo that prefetches the first layers' and the MTP layer's experts |
 | `Q4_EXPERT_IO_THREADS` | 4 | Expert read threads |
 | `Q4_EXPERT_FILE` | next to the model | Path of the expert file |

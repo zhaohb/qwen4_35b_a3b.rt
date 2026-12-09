@@ -196,6 +196,18 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 
 长 prompt 想要最短 TTFT，用 `Q4_EXPERT_CACHE_GB=1.5 Q4_GPU_MARGIN_GB=0.2` 加 `--prefill 2048`：4K 为 **4.71 s**（此时 TPOT 为 64.5 ms）。每行交替跑 3 轮取最好的一次，每次输出都相同；8K 是 `q4rt decode` 的默认上下文，128K 是 server 的默认上下文。
 
+**跳过不在内存里的专家（`Q4_EXPERT_SKIP_MISSING=1`，实验功能，默认关闭，会改变输出）。** 打开开关后同样的测试，每格跑 2 次取最好；TTFT 不变（prefill 仍然精确）：
+
+| Prompt | 上下文 | 普通 | MTP k=2 + prompt lookup |
+|---|---|---:|---:|
+| 1K | 8K | **53.3 ms**（18.8 tok/s） | **30.6 ms**（32.7 tok/s） |
+| 4K | 8K | **56.4 ms**（17.7 tok/s） | **34.2 ms**（29.2 tok/s） |
+| 1K | 128K | **53.7 ms**（18.6 tok/s） | **31.8 ms**（31.4 tok/s） |
+| 4K | 128K | **57.5 ms**（17.4 tok/s） | **35.4 ms**（28.2 tok/s） |
+| 短 prompt（haiku） | 8K | 50.3 ms（19.9 tok/s） | 32.0 ms（31.2 tok/s） |
+
+decode 不再等待读 SSD：比精确路径普通 decode 快 7–10%，MTP 快 20–22%；MTP 接受率保持在 0.72–0.82。生成几十个 token 后文字就与精确输出不同；所试样例（总结、数学、代码）的答案都正确，但还没有做质量评测。通过 server 运行时（128K，加载了视觉塔，T0 更小），短对话预热后约 34–37 ms/token。
+
 **这些测试的配置：**
 
 | 项目 | 设置 |
@@ -248,7 +260,7 @@ KV 放在 GPU 上时 256K 仍放得下（T0 变小，约 80 ms/token），512K �
 | `Q4_EXPERT_CACHE_POLICY` | arc | T1 淘汰策略：`arc` 或 `lru` |
 | `Q4_EXPERT_T0_FULL` | 2 | 专家全部放进 T0 的前几层（预算小时自动减少） |
 | `Q4_EXPERT_T0_FULL_MTP=0` | 开 | 开 MTP 时不再把 MTP 层的专家全部放进 T0 |
-| `Q4_EXPERT_SKIP_MISSING=1` | 关 | **实验功能，会改变输出**：decode / verify / batch 时，不在 T0、也没有已读完 T1 槽位的专家直接跳过，不读 SSD（输出按 0 计，其余路由权重乘以 1 /（1 − 它的权重））。不再等待读盘，prompt 的 prefill 仍然精确。实测普通 decode 快 5–10%，MTP 快 20%；所试样例的答案都正确，但文字与精确输出不同 |
+| `Q4_EXPERT_SKIP_MISSING=1` | 关 | **实验功能，会改变输出**：decode / verify / batch 时，不在 T0、也没有已读完 T1 槽位的专家直接跳过，不读 SSD（输出按 0 计，其余路由权重乘以 1 /（1 − 它的权重））。不再等待读盘，prompt 的 prefill 仍然精确。实测普通 decode 快 7–10%，MTP 快 20–22%（见性能一节）；所试样例的答案都正确，但文字与精确输出不同 |
 | `Q4_EXPERT_TOKEN_MEMO=0` | 开 | 关闭按 token 记忆、预取前两层和 MTP 层专家的功能 |
 | `Q4_EXPERT_IO_THREADS` | 4 | 读专家的线程数 |
 | `Q4_EXPERT_FILE` | 模型旁边 | 专家文件路径 |
