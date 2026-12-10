@@ -11,6 +11,12 @@ pub fn rec_bytes(h: usize, mi: usize, group: usize) -> usize {
     mi * h + 2 * mi * (h / group) * 2 + h * mi / 2 + h * (mi / group) * 2
 }
 
+/// Bytes of an asymmetric int4 record (OpenVINO, group 128): the group-128 layout above followed by the zero points,
+/// gate||up [2I][K/128] then down [H][I/128], 4 bits each, low nibble first: 1,634,304 = 399 x 4 KiB.
+pub fn rec_bytes_asym(h: usize, mi: usize) -> usize {
+    rec_bytes(h, mi, 128) + (2 * mi * (h / 128) + h * (mi / 128)) / 2
+}
+
 const HEAT_MAGIC: &[u8; 8] = b"Q4HEAT1\0";
 
 /// The heat file of an expert file: Q4_EXPERT_HEAT, else q4rt_expert_heat.bin beside it.
@@ -143,12 +149,11 @@ pub fn expert_file(ck: &loader::Checkpoint, path: &Path, layer_base: &[String], 
     Ok(sums)
 }
 
-/// Writes the expert file (all `nl` int4 layers x `ne` experts, one [`rec_bytes`] record each) from the checkpoint
-/// and returns the record checksums. Written through a temporary file, unbuffered on Windows (no page cache).
-fn build_expert_file(ck: &loader::Checkpoint, path: &Path, layer_base: &[String], ne: usize, h: usize, mi: usize, g: usize) -> Result<Vec<u64>> {
-    let rec = rec_bytes(h, mi, g);
-    let want = (layer_base.len() * ne * rec) as u64;
-    let mut sums = Vec::with_capacity(layer_base.len() * ne);
+/// Writes `nrec` records of `rec` bytes to `path` through a temporary file (unbuffered on Windows: no page cache),
+/// `fill(i, record)` producing record i, and returns the record checksums.
+fn write_records(path: &Path, nrec: usize, rec: usize, mut fill: impl FnMut(usize, &mut [u8]) -> Result<()>) -> Result<Vec<u64>> {
+    let want = (nrec * rec) as u64;
+    let mut sums = Vec::with_capacity(nrec);
     // the old file and its metadata go first (a stale one must not survive a failed rewrite; and the space)
     let _ = std::fs::remove_file(meta_path(path));
     let _ = std::fs::remove_file(path);
@@ -175,6 +180,31 @@ fn build_expert_file(ck: &loader::Checkpoint, path: &Path, layer_base: &[String]
     }
     let _free = Free(bp, layout);
     let buf = unsafe { std::slice::from_raw_parts_mut(bp, N * rec) };
+    let mut n = 0;
+    for i in 0..nrec {
+        let out = &mut buf[n * rec..(n + 1) * rec];
+        fill(i, out)?;
+        sums.push(sum64(out));
+        n += 1;
+        if n == N {
+            std::io::Write::write_all(&mut f, buf)?;
+            n = 0;
+        }
+    }
+    if n > 0 {
+        std::io::Write::write_all(&mut f, &buf[..n * rec])?;
+    }
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    eprintln!("offload: expert file written in {:.0} s", s.elapsed().as_secs_f64());
+    Ok(sums)
+}
+
+/// Writes the expert file (all `nl` int4 layers x `ne` experts, one [`rec_bytes`] record each) from the checkpoint
+/// and returns the record checksums.
+fn build_expert_file(ck: &loader::Checkpoint, path: &Path, layer_base: &[String], ne: usize, h: usize, mi: usize, g: usize) -> Result<Vec<u64>> {
+    let rec = rec_bytes(h, mi, g);
     let mut src = vec![];
     // a [rows][cols] matrix of `es`-byte elements into [cols][rows] at dst (as the arena's Xf::T32 / T16)
     let transpose = |src: &[u8], dst: &mut [u8], rows: usize, cols: usize, es: usize| {
@@ -185,45 +215,86 @@ fn build_expert_file(ck: &loader::Checkpoint, path: &Path, layer_base: &[String]
             }
         }
     };
-    let mut n = 0;
-    for base in layer_base {
-        for e in 0..ne {
-            let p = format!("{base}.{e}");
-            let out = &mut buf[n * rec..(n + 1) * rec];
-            let read = |name: &str, src: &mut Vec<u8>| -> Result<()> {
-                let t = ck.get(name)?;
-                src.resize(t.nbytes as usize, 0);
-                ck.read(t, src)
-            };
-            // gate rows then up rows: qweight [K/8][I] i32 -> [I][K/8]; scales [K/G][I] f16 -> [I][K/G]
-            let (gq, gs) = (mi * h / 2, mi * (h / g) * 2);
-            for (i, t) in ["gate_proj", "up_proj"].iter().enumerate() {
-                read(&format!("{p}.{t}.qweight"), &mut src)?;
-                transpose(&src, &mut out[i * gq..(i + 1) * gq], h / 8, mi, 4);
-                read(&format!("{p}.{t}.scales"), &mut src)?;
-                let o = 2 * gq + i * gs;
-                transpose(&src, &mut out[o..o + gs], h / g, mi, 2);
-            }
-            let dno = 2 * gq + 2 * gs;
-            read(&format!("{p}.down_proj.qweight"), &mut src)?;
-            transpose(&src, &mut out[dno..dno + h * mi / 2], mi / 8, h, 4);
-            read(&format!("{p}.down_proj.scales"), &mut src)?;
-            let o = dno + h * mi / 2;
-            transpose(&src, &mut out[o..o + h * (mi / g) * 2], mi / g, h, 2);
-            sums.push(sum64(out));
-            n += 1;
-            if n == N {
-                std::io::Write::write_all(&mut f, buf)?;
-                n = 0;
+    write_records(path, layer_base.len() * ne, rec, |i, out| {
+        let p = format!("{}.{}", layer_base[i / ne], i % ne);
+        let read = |name: &str, src: &mut Vec<u8>| -> Result<()> {
+            let t = ck.get(name)?;
+            src.resize(t.nbytes as usize, 0);
+            ck.read(t, src)
+        };
+        // gate rows then up rows: qweight [K/8][I] i32 -> [I][K/8]; scales [K/G][I] f16 -> [I][K/G]
+        let (gq, gs) = (mi * h / 2, mi * (h / g) * 2);
+        for (i, t) in ["gate_proj", "up_proj"].iter().enumerate() {
+            read(&format!("{p}.{t}.qweight"), &mut src)?;
+            transpose(&src, &mut out[i * gq..(i + 1) * gq], h / 8, mi, 4);
+            read(&format!("{p}.{t}.scales"), &mut src)?;
+            let o = 2 * gq + i * gs;
+            transpose(&src, &mut out[o..o + gs], h / g, mi, 2);
+        }
+        let dno = 2 * gq + 2 * gs;
+        read(&format!("{p}.down_proj.qweight"), &mut src)?;
+        transpose(&src, &mut out[dno..dno + h * mi / 2], mi / 8, h, 4);
+        read(&format!("{p}.down_proj.scales"), &mut src)?;
+        let o = dno + h * mi / 2;
+        transpose(&src, &mut out[o..o + h * (mi / g) * 2], mi / g, h, 2);
+        Ok(())
+    })
+}
+
+/// The expert file of an OpenVINO checkpoint: layers `layers` of `ck.experts` (Q4A, group 128) as
+/// [`rec_bytes_asym`] records (bytes copied, not requantized: gate rows then up rows, their scales, down, its scales,
+/// the gate||up then down zero points); the existing file when its metadata matches.
+pub fn expert_file_ov(ck: &ovir::OvCheckpoint, path: &Path, layers: &[usize], ne: usize, h: usize, mi: usize) -> Result<Vec<u64>> {
+    let rec = rec_bytes_asym(h, mi);
+    // fingerprint: the expert tensors' sources and the IR files' sizes
+    let mut fp = 0xcbf29ce484222325u64;
+    for &l in layers {
+        let x = &ck.experts[l];
+        for t in [&x.gate, &x.up, &x.down] {
+            for s in [Some(t.q), t.s, t.z].into_iter().flatten() {
+                let len = std::fs::metadata(&ck.irs[s.ir].1.bin).map_or(0, |m| m.len());
+                for v in [s.off, s.len, len] {
+                    for b in v.to_le_bytes() {
+                        fp = (fp ^ b as u64).wrapping_mul(0x100000001b3);
+                    }
+                }
             }
         }
     }
-    if n > 0 {
-        std::io::Write::write_all(&mut f, &buf[..n * rec])?;
+    // group field 128 | 1 << 32: asymmetric (never equal to a GPTQ file's header)
+    let head = [layers.len() as u64, ne as u64, h as u64, mi as u64, 128 | (1 << 32), rec as u64, fp];
+    let want = (layers.len() * ne * rec) as u64;
+    if let Some(m) = read_meta(path).filter(|m| m.head == head && m.sums.len() == layers.len() * ne) {
+        if std::fs::metadata(path).is_ok_and(|f| f.len() == want) {
+            return Ok(m.sums);
+        }
     }
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, path)?;
-    eprintln!("offload: expert file written in {:.0} s", s.elapsed().as_secs_f64());
+    // one layer's tensors at a time (~0.4 GB), then its 256 records
+    let (gq, gs, dq, ds) = (mi * h / 2, mi * (h / 128) * 2, h * mi / 2, h * (mi / 128) * 2);
+    let (gz, dz) = (mi * (h / 128) / 2, h * (mi / 128) / 2);
+    let mut cur: Option<(usize, Vec<Vec<u8>>)> = None;
+    let sums = write_records(path, layers.len() * ne, rec, |i, out| {
+        let (li, e) = (i / ne, i % ne);
+        if cur.as_ref().is_none_or(|c| c.0 != li) {
+            let x = &ck.experts[layers[li]];
+            let mut v = vec![];
+            for t in [&x.gate, &x.up, &x.down] {
+                v.push(ck.read(t.q)?);
+                v.push(ck.read(t.s.unwrap())?);
+                v.push(ck.read(t.z.unwrap())?);
+            }
+            cur = Some((li, v));
+        }
+        let t = &cur.as_ref().unwrap().1;
+        // t: gate q, s, z, up q, s, z, down q, s, z
+        let mut o = 0;
+        for (k, len) in [(0, gq), (3, gq), (1, gs), (4, gs), (6, dq), (7, ds), (2, gz), (5, gz), (8, dz)] {
+            out[o..o + len].copy_from_slice(&t[k][e * len..(e + 1) * len]);
+            o += len;
+        }
+        anyhow::ensure!(o == rec, "OV record layout: {o} bytes for {rec}");
+        Ok(())
+    })?;
+    write_meta(path, &Meta { head, sums: sums.clone() })?;
     Ok(sums)
 }

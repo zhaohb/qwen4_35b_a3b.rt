@@ -23,7 +23,7 @@ mod predict;
 mod store;
 
 pub use io::open_unbuffered;
-pub use store::{expert_file, rec_bytes};
+pub use store::{expert_file, expert_file_ov, rec_bytes, rec_bytes_asym};
 
 use anyhow::{Result, bail};
 use std::cell::{Cell, RefCell};
@@ -44,6 +44,9 @@ pub struct OffloadSrc {
     pub rec: usize,
     /// Record checksums (store::sum64), checked on every read unless Q4_EXPERT_VERIFY=0.
     pub sums: std::sync::Arc<Vec<u64>>,
+    /// Asymmetric int4 records (OpenVINO): zero points after the scales ([`store::rec_bytes_asym`]); the expert
+    /// kernels come from the ZP builds.
+    pub asym: bool,
 }
 
 /// A read stuck this long means a dead disk or driver: fail the step.

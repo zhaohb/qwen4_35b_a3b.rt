@@ -194,9 +194,8 @@ fn sample(logits: &[f32], s: &Sampling, rng: &mut Rng) -> u32 {
 
 fn engine_thread(o: ServeOpts, rx: std::sync::mpsc::Receiver<Job>, ready: Arc<App>) -> Result<()> {
     let m = model::ModelDesc::load(&o.model)?;
-    let ck = loader::Checkpoint::open(&o.model)?;
     let gpu = ze::Gpu::open()?;
-    let (w, st) = runtime::weights::Weights::load(&gpu, &m, &ck)?;
+    let (w, st) = runtime::weights::Weights::open(&gpu, &m, &o.model)?;
     eprintln!("weights: {:.1} GB in {:.1} s", st.bytes as f64 / 1e9, st.seconds);
     let mut eng = runtime::engine::Engine::new_seqs(&gpu, m, w, o.max_ctx, o.slots.max(1))?;
     if let Some((frac, threads, gdn)) = o.split {

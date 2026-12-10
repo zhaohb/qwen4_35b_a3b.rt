@@ -23,6 +23,9 @@ use ze::{Buf, Gpu, MemKind};
 
 const ALIGN: u64 = 256;
 
+#[path = "weights_ov.rs"]
+mod ov;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Span {
     pub offset: u64,
@@ -68,6 +71,15 @@ pub struct Weights<'g> {
     /// Tensors kept in process memory instead of the GPU-visible arena (with the offload: the token embedding, of
     /// which a step needs a few rows, and the BF16 lm_head, read once to build the int8 head).
     pub cpu: HashMap<String, Vec<u8>>,
+    /// Dense tensors and row groups stored as Q4A row blocks (OpenVINO int4 checkpoints, [`ovir::q4a_row_bytes`]);
+    /// everything else is BF16. Empty for safetensors checkpoints.
+    pub q4a: std::collections::HashSet<String>,
+    /// The PLE n-gram rows are int8 with one f16 scale per row (OpenVINO).
+    pub ngram_i8: bool,
+    /// OpenVINO: the int8 lm_head as stored: q - 128, f32 scale and f32 zero point - 128 per row.
+    pub head_ov: Option<(Vec<i8>, Vec<f32>, Vec<f32>)>,
+    /// OpenVINO: every layer's router rows [ne][h] as BF16, for the offload's expert prediction on the CPU.
+    pub routers_bf16: Vec<Vec<u16>>,
 }
 
 /// The tensors [`Weights::cpu`] holds with the MoE offload.
@@ -337,6 +349,15 @@ impl Plan {
 }
 
 impl<'g> Weights<'g> {
+    /// Loads the checkpoint in `dir`: an OpenVINO IR export (`openvino_language_model.xml`) or safetensors shards.
+    pub fn open(gpu: &'g Gpu, m: &ModelDesc, dir: &std::path::Path) -> Result<(Weights<'g>, LoadStats)> {
+        if ovir::is_ov(dir) {
+            return ov::load_ov(gpu, m, dir);
+        }
+        let ck = Checkpoint::open(dir)?;
+        Weights::load(gpu, m, &ck)
+    }
+
     pub fn load(gpu: &'g Gpu, m: &ModelDesc, ck: &Checkpoint) -> Result<(Weights<'g>, LoadStats)> {
         let c = &m.cfg;
         let lm = "model.language_model";
@@ -626,7 +647,7 @@ impl<'g> Weights<'g> {
             let g = off_group.unwrap() as usize;
             let sums = crate::offload::expert_file(ck, &path, &off_bases, ne as usize, h as usize, mi as usize, g)?;
             let rec = crate::offload::rec_bytes(h as usize, mi as usize, g);
-            Some(crate::offload::OffloadSrc { path, nl: off_bases.len(), nt: m.layers.len(), ne: ne as usize, group: g, rec, sums: std::sync::Arc::new(sums) })
+            Some(crate::offload::OffloadSrc { path, nl: off_bases.len(), nt: m.layers.len(), ne: ne as usize, group: g, rec, sums: std::sync::Arc::new(sums), asym: false })
         };
         let mut cpu = HashMap::new();
         for n in CPU_SIDE.iter().filter(|_| offload_on) {
@@ -669,7 +690,7 @@ impl<'g> Weights<'g> {
             pm.prefetch();
         }
         let stats = LoadStats { bytes: plan.copies.iter().map(|(t, _, _)| t.nbytes).sum(), seconds: t0.elapsed().as_secs_f64() };
-        Ok((Weights { arena, dense, groups, experts, ngram, ngram_scale, ngram_rows, ngram_bf16, ple_map, offload, cpu }, stats))
+        Ok((Weights { arena, dense, groups, experts, ngram, ngram_scale, ngram_rows, ngram_bf16, ple_map, offload, cpu, q4a: Default::default(), ngram_i8: false, head_ov: None, routers_bf16: vec![] }, stats))
     }
 
     /// Device address of a dense tensor.

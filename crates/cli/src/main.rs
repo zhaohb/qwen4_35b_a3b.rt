@@ -99,6 +99,9 @@ enum Cmd {
         model: std::path::PathBuf,
         #[arg(long)]
         reference: Option<std::path::PathBuf>,
+        /// Also load the weights (Weights::open, Q4_OFFLOAD=1: writes the expert file once) and check the arena.
+        #[arg(long)]
+        load: bool,
     },
     /// Tokenizer parity helper: encodes a JSON list of strings, prints a JSON list of id lists and the
     /// streamed detokenization of each (tools/oracle/tok_parity.py compares them with Qwen4Tokenizer).
@@ -173,16 +176,15 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Inspect { model } => inspect(&model),
-        Cmd::OvInspect { model, reference } => ov::inspect(&model, reference.as_deref()),
+        Cmd::OvInspect { model, reference, load } => ov::inspect(&model, reference.as_deref(), load),
         Cmd::TokEncode { model, corpus, allow_special } => tok_encode(&model, &corpus, allow_special),
         Cmd::ChatEncode { model, cases } => chat_encode(&model, &cases),
         Cmd::ParseResponse { model, cases } => parse_response(&model, &cases),
         Cmd::Load { model } => load(&model),
         Cmd::VisionChat { model, image, question, n, split, ids: show_ids, mtp } => {
             let m = model::ModelDesc::load(&model)?;
-            let ck = loader::Checkpoint::open(&model)?;
             let gpu = ze::Gpu::open()?;
-            let (w, _) = runtime::weights::Weights::load(&gpu, &m, &ck)?;
+            let (w, _) = runtime::weights::Weights::open(&gpu, &m, &model)?;
             let mut eng = runtime::engine::Engine::new(&gpu, m, w, 32768)?;
             if split {
                 eng.enable_split(0.35, 11, 0.45)?;
@@ -225,9 +227,8 @@ fn main() -> Result<()> {
         }
         Cmd::VisionRun { model, image, out_dir } => {
             let m = model::ModelDesc::load(&model)?;
-            let ck = loader::Checkpoint::open(&model)?;
             let gpu = ze::Gpu::open()?;
-            let (w, _) = runtime::weights::Weights::load(&gpu, &m, &ck)?;
+            let (w, _) = runtime::weights::Weights::open(&gpu, &m, &model)?;
             let hidden = m.cfg.hidden_size as usize;
             let mut eng = runtime::engine::Engine::new(&gpu, m, w, 4096)?;
             eng.enable_prefill(256)?;
@@ -406,9 +407,8 @@ fn load(dir: &std::path::Path) -> Result<()> {
 
 fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<String>, mtp_measure: bool, mtp_k: usize, n: usize, max_ctx: usize, profile: bool, split: Option<(f64, usize, f64)>, prefill: usize) -> Result<()> {
     let m = model::ModelDesc::load(dir)?;
-    let ck = loader::Checkpoint::open(dir)?;
     let gpu = ze::Gpu::open()?;
-    let (w, st) = runtime::weights::Weights::load(&gpu, &m, &ck)?;
+    let (w, st) = runtime::weights::Weights::open(&gpu, &m, dir)?;
     eprintln!("weights: {:.1} GB in {:.1} s", st.bytes as f64 / 1e9, st.seconds);
     let tok = tokenizer::Tokenizer::load(dir)?;
     // Q4_SEQS / Q4_SEQ (test aid): an engine with that many sequence slots, decoding in slot Q4_SEQ

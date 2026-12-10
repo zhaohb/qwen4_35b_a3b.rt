@@ -300,23 +300,30 @@ impl OvCheckpoint {
 
     /// The first `rows` rows of a single (count 1) tensor, for sampling large matrices.
     pub fn head_rows(t: &OvTensor, rows: u64) -> OvTensor {
-        if t.count != 1 || rows >= t.n || matches!(t.form, Form::F32 | Form::BF16) {
+        Self::slice_rows(t, 0, rows.min(t.n))
+    }
+
+    /// Rows r0 .. r1 of a single (count 1) U8A / I8S matrix, or of a Q4A one at an even r0 (zero points pack two
+    /// groups per byte); small tensors are returned whole.
+    pub fn slice_rows(t: &OvTensor, r0: u64, r1: u64) -> OvTensor {
+        if t.count != 1 || matches!(t.form, Form::F32 | Form::BF16) || (r0 == 0 && r1 >= t.n) {
             return t.clone();
         }
         let mut h = t.clone();
-        h.n = rows;
-        let cut = |s: Src, len: u64| Src { len, ..s };
+        h.n = r1 - r0;
+        let cut = |s: Src, off: u64, len: u64| Src { off: s.off + off, len, ..s };
         match t.form {
             Form::Q4A => {
                 let g = t.k / 128;
-                h.q = cut(t.q, rows * t.k / 2);
-                h.s = t.s.map(|s| cut(s, rows * g * 2));
-                h.z = t.z.map(|z| cut(z, (rows * g).div_ceil(2)));
+                assert!((r0 * g) % 2 == 0, "Q4A slice at an odd zero-point nibble");
+                h.q = cut(t.q, r0 * t.k / 2, h.n * t.k / 2);
+                h.s = t.s.map(|s| cut(s, r0 * g * 2, h.n * g * 2));
+                h.z = t.z.map(|z| cut(z, r0 * g / 2, (h.n * g).div_ceil(2)));
             }
             _ => {
-                h.q = cut(t.q, rows * t.k);
-                h.s = t.s.map(|s| cut(s, rows * 2));
-                h.z = t.z.map(|z| cut(z, rows));
+                h.q = cut(t.q, r0 * t.k, h.n * t.k);
+                h.s = t.s.map(|s| cut(s, r0 * 2, h.n * 2));
+                h.z = t.z.map(|z| cut(z, r0, h.n));
             }
         }
         h
@@ -367,6 +374,84 @@ impl OvCheckpoint {
                 }
             }
         })
+    }
+}
+
+/// Bytes of one Q4A row block: K/2 bytes of nibbles (low nibble first), K/128 f16 scales, K/128 4-bit zero points
+/// (low nibble first), padded to 16 bytes. A matrix is N such blocks back to back, so any row (and any group of
+/// matrices concatenated along N) is addressed as `base + row * q4a_row_bytes(K)`.
+pub fn q4a_row_bytes(k: u64) -> u64 {
+    let g = k / 128;
+    (k / 2 + g * 2 + g.div_ceil(2)).div_ceil(16) * 16
+}
+
+/// Dequantizes one Q4A row block of K columns into `out` (f32): w = s (q - z) per group of 128.
+pub fn q4a_decode_row(block: &[u8], k: usize, out: &mut [f32]) {
+    let g = k / 128;
+    for j in 0..g {
+        let s = f16_to_f32(u16::from_le_bytes([block[k / 2 + 2 * j], block[k / 2 + 2 * j + 1]]));
+        let z = ((block[k / 2 + 2 * g + j / 2] >> ((j & 1) * 4)) & 15) as f32;
+        for i in j * 128..(j + 1) * 128 {
+            out[i] = s * (((block[i / 2] >> ((i & 1) * 4)) & 15) as f32 - z);
+        }
+    }
+}
+
+impl OvCheckpoint {
+    /// Writes the Q4A matrix `t` (count 1) as row blocks into `dst` (n * q4a_row_bytes(k) bytes); bytes are copied,
+    /// not requantized.
+    pub fn write_q4a_rows(&self, t: &OvTensor, dst: &mut [u8]) -> Result<()> {
+        if t.form != Form::Q4A || t.count != 1 || t.k % 128 != 0 {
+            bail!("{}: {:?} x {} [{}][{}] is not a Q4A matrix", t.from, t.form, t.count, t.n, t.k);
+        }
+        let (n, k, g) = (t.n as usize, t.k as usize, (t.k / 128) as usize);
+        let rb = q4a_row_bytes(t.k) as usize;
+        if dst.len() != n * rb {
+            bail!("{}: {} bytes for {n} row blocks of {rb}", t.from, dst.len());
+        }
+        let (q, s, z) = (self.read(t.q)?, self.read(t.s.unwrap())?, self.read(t.z.unwrap())?);
+        dst.fill(0);
+        for r in 0..n {
+            let row = &mut dst[r * rb..(r + 1) * rb];
+            row[..k / 2].copy_from_slice(&q[r * k / 2..(r + 1) * k / 2]);
+            row[k / 2..k / 2 + 2 * g].copy_from_slice(&s[r * g * 2..(r + 1) * g * 2]);
+            for j in 0..g {
+                let gi = r * g + j;
+                let v = (z[gi / 2] >> ((gi & 1) * 4)) & 15;
+                row[k / 2 + 2 * g + j / 2] |= v << ((j & 1) * 4);
+            }
+        }
+        Ok(())
+    }
+
+    /// A small tensor as BF16 values the kernels can use as-is. For a folded 1 + w the BF16 w is chosen so that
+    /// 1 + w in f32 (as the kernels compute it) equals the stored 1 + w where one of the neighbouring BF16 values does.
+    pub fn small_bf16(&self, t: &OvTensor) -> Result<Vec<u16>> {
+        let v = self.f32(t)?;
+        if t.fold != Fold::Minus1 {
+            return Ok(v.iter().map(|&x| to_bf16(x)).collect());
+        }
+        let stored = { let mut u = t.clone(); u.fold = Fold::None; self.f32(&u)? };
+        Ok(v.iter().zip(&stored).map(|(&w, &c)| {
+            let b = to_bf16(w);
+            [b, b.wrapping_add(1), b.wrapping_sub(1)].into_iter().find(|&x| 1.0f32 + f32::from_bits((x as u32) << 16) == c).unwrap_or(b)
+        }).collect())
+    }
+
+    /// The U8A lm_head as the engine's int8 head: q - 128 (i8), f32 scale and f32 zero point - 128 per row
+    /// (w = s (q - z) unchanged).
+    pub fn head_i8(&self, t: &OvTensor) -> Result<(Vec<i8>, Vec<f32>, Vec<f32>)> {
+        if t.form != Form::U8A {
+            bail!("{}: {:?} is not a U8A matrix", t.from, t.form);
+        }
+        let q = self.read(t.q)?;
+        let s = self.read(t.s.unwrap())?;
+        let z = self.read(t.z.unwrap())?;
+        Ok((
+            q.iter().map(|&x| (x as i16 - 128) as i8).collect(),
+            s.chunks(2).map(|x| f16_to_f32(u16::from_le_bytes([x[0], x[1]]))).collect(),
+            z.iter().map(|&x| x as f32 - 128.0).collect(),
+        ))
     }
 }
 
