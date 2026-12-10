@@ -64,14 +64,28 @@ inline float q4a_dot(__global const uchar *row, uint K, __global const ushort *x
     QSTEP(4, w.s4, sv.s4) QSTEP(5, w.s5, sv.s5) QSTEP(6, w.s6, sv.s6) QSTEP(7, w.s7, sv.s7)
 #undef QSTEP
   }
+  // the rest (K = 256 / 512 rows, split-K slices): 4, 2, then 1 group per block read
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+#define QSTEP1(J, WJ)                                                                         \
+  {                                                                                           \
+    const uint g = k / 128 + (J);                                                             \
+    __global const ushort *xk = x + k + 128 * (J) + 8 * lane;                                 \
+    float4 lo, hi;                                                                            \
+    q4z_x8(WJ, q4a_zero(zb, g), &lo, &hi);                                                    \
+    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), vload_half(g, s), acc);        \
+  }
+    QSTEP1(0, w.s0) QSTEP1(1, w.s1) QSTEP1(2, w.s2) QSTEP1(3, w.s3)
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    QSTEP1(0, w.s0) QSTEP1(1, w.s1)
+  }
   for (; k < k1; k += 128) {
     const uint w = intel_sub_group_block_read(q + k / 8);
-    const uint g = k / 128;
-    __global const ushort *xk = x + k + 8 * lane;
-    float4 lo, hi;
-    q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
-    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), vload_half(g, s), acc);
+    QSTEP1(0, w)
   }
+#undef QSTEP1
   return acc;
 }
 
@@ -118,18 +132,31 @@ inline void q4a_dot_m(__global const uchar *row, uint K, __global const ushort *
     QSTEPM(4, w.s4, sv.s4) QSTEPM(5, w.s5, sv.s5) QSTEPM(6, w.s6, sv.s6) QSTEPM(7, w.s7, sv.s7)
 #undef QSTEPM
   }
+#define QSTEPM1(J, WJ)                                                                        \
+  {                                                                                           \
+    const uint g = k / 128 + (J);                                                             \
+    float4 lo, hi;                                                                            \
+    q4z_x8(WJ, q4a_zero(zb, g), &lo, &hi);                                                    \
+    const float sc = vload_half(g, s);                                                        \
+    for (uint m = 0; m < 8; m++)                                                              \
+      if (m < M) {                                                                            \
+        __global const ushort *xk = X + (ulong)m * ldx + k + 128 * (J) + 8 * lane;            \
+        acc[m] = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, acc[m]);            \
+      }                                                                                       \
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    QSTEPM1(0, w.s0) QSTEPM1(1, w.s1) QSTEPM1(2, w.s2) QSTEPM1(3, w.s3)
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    QSTEPM1(0, w.s0) QSTEPM1(1, w.s1)
+  }
   for (; k < k1; k += 128) {
     const uint w = intel_sub_group_block_read(q + k / 8);
-    const uint g = k / 128;
-    float4 lo, hi;
-    q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
-    const float sc = vload_half(g, s);
-    for (uint m = 0; m < 8; m++)
-      if (m < M) {
-        __global const ushort *xk = X + (ulong)m * ldx + k + 8 * lane;
-        acc[m] = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, acc[m]);
-      }
+    QSTEPM1(0, w)
   }
+#undef QSTEPM1
 }
 
 // bf16(n - z) of nibbles 2i, 2i + 1 of w, packed (low = k even), for DPAS B operands.

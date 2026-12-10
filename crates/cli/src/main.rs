@@ -600,6 +600,13 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
                     eprintln!("verify {:<22} {:>6.1} launches/step {:>8.3} ms/step", name, *cnt as f64 / sd, ns / sd / 1e6);
                 }
                 eprintln!("verify kernel time {:.2} ms/step", total / sd / 1e6);
+                if std::env::var("Q4_PROF_SHAPES").is_ok_and(|v| v == "1") {
+                    let mut rows: Vec<_> = eng.prof_shape.iter().collect();
+                    rows.sort_by(|a, b| b.1.1.partial_cmp(&a.1.1).unwrap());
+                    for ((name, a, b), (cnt, ns)) in rows.into_iter().take(30) {
+                        eprintln!("vshape {:<22} {:>6} {:>6} {:>6.1} launches/step {:>8.1} us/launch {:>7.3} ms/step", name, a, b, *cnt as f64 / sd, ns / *cnt as f64 / 1e3, ns / sd / 1e6);
+                    }
+                }
             }
             for (k, n, w, c) in eng.vsplit_stats() {
                 eprintln!("vsplit {k:<7} {n:>5} points  wait {w:>7.1} us  cpu {c:>7.1} us");
@@ -723,6 +730,22 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
                 eprintln!("{:<16} {:>6} launches/step {:>8.3} ms/step {:>5.1}%", name, *cnt as f64 / steps, ns / steps / 1e6, ns / total * 100.0);
             }
             eprintln!("kernel time {:.2} ms/step over {} steps", total / steps / 1e6, steps);
+            if std::env::var("Q4_PROF_SHAPES").is_ok_and(|v| v == "1") {
+                // per kernel and first two u32 arguments (a GEMV's N, K): launches, time per launch, time per step
+                let mut rows: Vec<_> = eng.prof_shape.iter().collect();
+                rows.sort_by(|a, b| b.1.1.partial_cmp(&a.1.1).unwrap());
+                for ((name, a, b), (cnt, ns)) in rows.into_iter().take(40) {
+                    eprintln!("shape {:<22} {:>6} {:>6} {:>6.1} launches/step {:>8.1} us/launch {:>7.3} ms/step", name, a, b, *cnt as f64 / steps, ns / *cnt as f64 / 1e3, ns / steps / 1e6);
+                }
+            }
+            if std::env::var("Q4_PROF_SHAPES").is_ok_and(|v| v == "1") {
+                // per kernel and first two u32 arguments (a GEMV's N, K): launches, time per launch, time per step
+                let mut rows: Vec<_> = eng.prof_shape.iter().collect();
+                rows.sort_by(|a, b| b.1.1.partial_cmp(&a.1.1).unwrap());
+                for ((name, a, b), (cnt, ns)) in rows.into_iter().take(40) {
+                    eprintln!("shape {:<22} {:>6} {:>6} {:>6.1} launches/step {:>8.1} us/launch {:>7.3} ms/step", name, a, b, *cnt as f64 / steps, ns / *cnt as f64 / 1e3, ns / steps / 1e6);
+                }
+            }
         }
         return Ok(());
     }

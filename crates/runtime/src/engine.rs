@@ -156,6 +156,10 @@ pub struct Engine<'g> {
     probe: Option<(ze::EventPool<'g>, Vec<ze::Event<'g>>)>,
     probe_log: std::cell::RefCell<Vec<(&'static str, String)>>,
     pub prof: std::collections::BTreeMap<&'static str, (u64, f64)>,
+    /// The same per (kernel, first two u32 arguments) (--profile; shown with Q4_PROF_SHAPES=1).
+    pub prof_shape: std::collections::BTreeMap<(&'static str, u32, u32), (u64, f64)>,
+    prof_shapes: std::cell::RefCell<Vec<(u32, u32)>>,
+    rec_shapes: Vec<(u32, u32)>,
     /// Use the P2 byte-wise MoE kernels (reference for A/B checks).
     pub moe_v1: bool,
     /// Graph replay (plan 4.0): the step's launches recorded once into a regular command list and replayed;
@@ -467,7 +471,7 @@ impl<'g> Engine<'g> {
             gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, _module_bf: module_bf, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
             inv_freq, pos: 0, history: vec![], policy: policy::DraftPolicy::new(), draft_dv: std::cell::Cell::new(std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)), draft_dv_last: std::cell::Cell::new(32768), ngram_mult, ngram_off, ngram_vocab, max_ctx,
-            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), probe: None, probe_log: std::cell::RefCell::new(vec![]),
+            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
             moe_v1: std::env::var("Q4_MOE_V1").is_ok(),
             replay: std::env::var("Q4_EAGER").is_err(),
             head_i8: None,
@@ -737,6 +741,8 @@ impl<'g> Engine<'g> {
             let mut names = self.prof_names.borrow_mut();
             let e = &self.prof_events[names.len()];
             names.push(name);
+            let mut u = args.iter().filter_map(|a| if let Arg::U32(v) = a { Some(*v) } else { None });
+            self.prof_shapes.borrow_mut().push((u.next().unwrap_or(0), u.next().unwrap_or(0)));
             Some(e)
         };
         let target = if self.recording.get() { self.reg.as_ref().unwrap() } else { &self.list };
@@ -1190,10 +1196,15 @@ impl<'g> Engine<'g> {
 
     fn collect_profile(&mut self) -> Result<()> {
         let names = if self.replay { self.rec_names.clone() } else { std::mem::take(&mut *self.prof_names.borrow_mut()) };
+        let shapes = if self.replay { self.rec_shapes.clone() } else { std::mem::take(&mut *self.prof_shapes.borrow_mut()) };
         for (i, n) in names.iter().enumerate() {
             let ns = self.prof_events[i].kernel_ns()?;
             self.prof_events[i].host_reset()?;
             let e = self.prof.entry(n).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ns;
+            let (a, b) = shapes.get(i).copied().unwrap_or((0, 0));
+            let e = self.prof_shape.entry((n, a, b)).or_insert((0, 0.0));
             e.0 += 1;
             e.1 += ns;
         }
@@ -1426,6 +1437,7 @@ impl<'g> Engine<'g> {
                 r?;
                 self.reg.as_ref().unwrap().close()?;
                 self.rec_names = std::mem::take(&mut *self.prof_names.borrow_mut());
+                self.rec_shapes = std::mem::take(&mut *self.prof_shapes.borrow_mut());
             }
             self.gpu.submit(self.reg.as_ref().unwrap(), &self.fence)?;
             if self.split.is_some() {

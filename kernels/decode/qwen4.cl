@@ -1041,6 +1041,56 @@ __kernel void hc_up_mix_sk(__global const ushort *Wup, __global const float *par
   __local float tl[512];
   const uint lid = get_local_id(0), nl = get_local_size(0);
   const uint N = NS;  // partial stride (>= lr + ninj; padded to 64 rows when the CPU split writes some rows)
+#ifdef WQ4A
+  if (lr == 256 && hc == 4 && cols == 16) {
+    // the 4 rows x 2 groups of this sub-group and the epilogue's n values first: independent of the prologue
+    const uint i0 = get_group_id(0) * 16;
+    const uint sgi = get_sub_group_id(), lane = get_sub_group_local_id();
+    uint wa[4][2];
+    float sa[4][2], za[4][2];
+    for (uint rr = 0; rr < 4; rr++) {
+      const uint q = sgi * 4 + rr;
+      __global const uchar *row = q4a_row(Wup, (q / 16) * H + i0 + q % 16, 256);
+      wa[rr][0] = intel_sub_group_block_read((__global const uint *)row);
+      wa[rr][1] = intel_sub_group_block_read((__global const uint *)row + 16);
+      sa[rr][0] = vload_half(0, (__global const half *)(row + 128));
+      sa[rr][1] = vload_half(1, (__global const half *)(row + 128));
+      const uchar zz = row[132];
+      za[rr][0] = (float)(zz & 15);
+      za[rr][1] = (float)(zz >> 4);
+    }
+    float nv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (lid < 16)
+      for (uint s = 0; s < 4; s++) nv[s] = bf(n[s * H + i0 + lid]);
+    for (uint i = lid; i < lr; i += nl) tl[i] = bf(to_bf(silu_f(rbf(rbf(sum_parts(part, S, N, i)) / hc))));
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint rr = 0; rr < 4; rr++) {
+      const uint q = sgi * 4 + rr;
+      float acc = 0.0f;
+      for (uint kb = 0; kb < 2; kb++) {
+        __local const float *xk = tl + 128 * kb + 8 * lane;
+        float4 lo, hi;
+        q4z_x8(wa[rr][kb], za[rr][kb], &lo, &hi);
+        acc = fma(dot(lo, vload4(0, xk)) + dot(hi, vload4(0, xk + 4)), sa[rr][kb], acc);
+      }
+      acc = sub_group_reduce_add(acc);
+      if (lane == 0) g[q / 16][q % 16] = rbf(sigmoid_f(rbf(acc)));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < 16) {
+      float acc = 0.0f;
+      for (uint s = 0; s < 4; s++) acc += rbf(g[s][lid] * nv[s]);
+      mixed[i0 + lid] = to_bf(acc / (float)hc);
+    }
+    if (get_group_id(0) == 0 && lid >= 32 && lid < 32 + ninj) {
+      const uint s = lid - 32;
+      const float raw = rbf(sum_parts(part, S, N, lr + s));
+      const float a = rbf(raw / (float)hc);
+      inj[s] = to_bf(2.0f * rbf(sigmoid_f(a)));
+    }
+    return;
+  }
+#endif
   for (uint i = lid; i < lr; i += nl) tl[i] = bf(to_bf(silu_f(rbf(rbf(sum_parts(part, S, N, i)) / hc))));
   barrier(CLK_LOCAL_MEM_FENCE);
   // cols (4, 8 or 16) output columns per work-group = 4 cols rows of W_up, cols / 4 rows per sub-group
