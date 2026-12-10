@@ -96,6 +96,8 @@ pub struct Offload<'g> {
     pub nt: usize,
     pub ne: usize,
     pub group: usize,
+    /// Asymmetric (OpenVINO) records: the ZP expert kernels.
+    pub asym: bool,
     /// Experts per layer not in T0 (set by prepare), and T1 slots.
     cold: Cell<usize>,
     nslots: usize,
@@ -169,6 +171,7 @@ impl<'g> Offload<'g> {
             nt: src.nt,
             ne,
             group: src.group,
+            asym: src.asym,
             cold: Cell::new(ne),
             nslots,
             rec: src.rec,

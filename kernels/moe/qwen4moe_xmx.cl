@@ -174,6 +174,26 @@ __kernel void moe_down_dpas_bf(__global const ushort *W, __global const uchar *S
 // expert table E[256] (record layout as in qwen4moe.cl). Only the addresses differ; built only with -DETAB.
 inline __global const uchar *erec(__global const uint *W, uint e) { return (__global const uchar *)(((__global const ulong *)W)[e]); }
 
+#ifdef ZP
+// asymmetric records (OpenVINO): the zero points after the down scales (gate||up [2I][K/GQ], then down [H][I/GQ])
+#define ZP_GU(I, K, H) ((ulong)(I) * (K) + 4ul * (I) * (K) / GQ + (ulong)(H) * (I) / 2 + 2ul * (H) * (I) / GQ)
+inline int zpn(__global const uchar *zb, ulong i) { return (int)((zb[i >> 1] >> ((i & 1) << 2)) & 15); }
+// bf16(n - z) pairs (exact) for the B operands
+inline uint i4zbfpair(uint w, uint i, int z) {
+  const int n0 = (int)((w >> (8 * i)) & 15u) - z, n1 = (int)((w >> (8 * i + 4)) & 15u) - z;
+  return (as_uint((float)n0) >> 16) | (as_uint((float)n1) & 0xffff0000u);
+}
+inline void i4z_unit_b(uint4 w, int z, int8 *b0, int8 *b1) {
+  *b0 = (int8)(i4zbfpair(w.s0, 0, z), i4zbfpair(w.s0, 1, z), i4zbfpair(w.s0, 2, z), i4zbfpair(w.s0, 3, z),
+               i4zbfpair(w.s1, 0, z), i4zbfpair(w.s1, 1, z), i4zbfpair(w.s1, 2, z), i4zbfpair(w.s1, 3, z));
+  *b1 = (int8)(i4zbfpair(w.s2, 0, z), i4zbfpair(w.s2, 1, z), i4zbfpair(w.s2, 2, z), i4zbfpair(w.s2, 3, z),
+               i4zbfpair(w.s3, 0, z), i4zbfpair(w.s3, 1, z), i4zbfpair(w.s3, 2, z), i4zbfpair(w.s3, 3, z));
+}
+#define UNIT_B(W, ZI, B0, B1) i4z_unit_b(W, zpn(zb, ZI), B0, B1)
+#else
+#define UNIT_B(W, ZI, B0, B1) i4_unit_b(W, B0, B1)
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_gu_dpas_i4_t(__global const uint *W, __global const half *S, __global const uint4 *tiles,
                                __global const uint *ntiles, __global const ushort *Xs, __global float *out, uint I, uint K) {
@@ -187,12 +207,16 @@ __kernel void moe_gu_dpas_i4_t(__global const uint *W, __global const half *S, _
   const uint kw = K / 8;
   __global const uint *wrow = (__global const uint *)rec + (ulong)r * kw;
   __global const half *srow = (__global const half *)(rec + (ulong)I * K) + (ulong)r * (K / GQ);
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, K, K);
+  const ulong zr = (ulong)r * (K / GQ);
+#endif
   M3_DECL(c)
   M3_DECL(q)
   for (uint u = 0; u < K / 32; u++) {
     A_READ(Xs, K, u)
     int8 b0, b1;
-    i4_unit_b(vload4(0, wrow + 4 * u), &b0, &b1);
+    UNIT_B(vload4(0, wrow + 4 * u), zr + u * 32 / GQ, &b0, &b1);
     M3_ALL(q, a0, b0)
     M3_ALL(q, a1, b1)
     if ((u + 1) * 32 % GQ == 0) {
@@ -218,12 +242,16 @@ __kernel void moe_down_dpas_i4_t(__global const uint *W, __global const half *S,
   const uint kw = I / 8;
   __global const uint *wrow = (__global const uint *)(rec + dn_off) + (ulong)r * kw;
   __global const half *srow = (__global const half *)(rec + dn_off + (ulong)H * I / 2) + (ulong)r * (I / GQ);
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, H, H) + (ulong)I * H / GQ;
+  const ulong zr = (ulong)r * (I / GQ);
+#endif
   M3_DECL(c)
   M3_DECL(q)
   for (uint u = 0; u < I / 32; u++) {
     A_READ(hs, I, u)
     int8 b0, b1;
-    i4_unit_b(vload4(0, wrow + 4 * u), &b0, &b1);
+    UNIT_B(vload4(0, wrow + 4 * u), zr + u * 32 / GQ, &b0, &b1);
     M3_ALL(q, a0, b0)
     M3_ALL(q, a1, b1)
     if ((u + 1) * 32 % GQ == 0) {

@@ -4,6 +4,101 @@
 #include "q4common.h"
 
 #define SG 16
+
+#ifdef WQ4A
+#include "q4a.h"
+
+// PLE n-gram rows (int8, one fp16 scale per row) for M tokens.
+__kernel void ple_gather_m_i8(__global const uchar *table, __global const uchar *scales, __global const ulong *rows,
+                              uint ldr, __global ushort *emb, uint lde, uint width, uint M) {
+  const uint gi = get_global_id(0), per = 16 * width;
+  if (gi >= per * M) return;
+  const uint tt = gi / per, i = gi % per;
+  const uint h = i / width, d = i % width;
+  const ulong r = rows[(ulong)tt * ldr + h];
+  emb[(ulong)tt * lde + i] = to_bf((float)as_char(table[r * width + d]) * vload_half(r, (__global const half *)scales));
+}
+
+// DPAS GEMM on Q4A weights: out[t][n] = sum_k W[n][k] X[t][k] over k in [k0, k1) for a tile of 64 rows t x 256
+// columns n per work-group (16 sub-groups of 16 columns; a lane's column is its weight row). B = bf16(q - z), exact;
+// each group's 4 steps of 32 k accumulate in q, then c += q * s (s: the lane's row scale). The structure of the int4
+// expert DPAS kernels (moe_gu_dpas_i4).
+#define QD_DECL(P) float8 P##0 = 0, P##1 = 0, P##2 = 0, P##3 = 0, P##4 = 0, P##5 = 0, P##6 = 0, P##7 = 0;
+#define QD_DP(P, i, A, B) P##i = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(vload8(i, A)), B, P##i);
+#define QD_ALL(P, A, B) QD_DP(P, 0, A, B) QD_DP(P, 1, A, B) QD_DP(P, 2, A, B) QD_DP(P, 3, A, B) \
+  QD_DP(P, 4, A, B) QD_DP(P, 5, A, B) QD_DP(P, 6, A, B) QD_DP(P, 7, A, B)
+#define QD_SC(i, sc) c##i += q##i * (sc); q##i = 0;
+#define QD_SCALE(sc) QD_SC(0, sc) QD_SC(1, sc) QD_SC(2, sc) QD_SC(3, sc) QD_SC(4, sc) QD_SC(5, sc) QD_SC(6, sc) QD_SC(7, sc)
+
+#define QD_BODY(K0, K1)                                                                                       \
+  const uint gnn = (N + 255) / 256;                                                                           \
+  const uint lane = get_sub_group_local_id();                                                                 \
+  const uint n = gn * 256 + get_sub_group_id() * 16 + lane;                                                   \
+  const uint t0 = gt * 64;                                                                                    \
+  __global const uchar *row = q4a_row(W, min(n, N - 1), K);                                                   \
+  __global const uint *wq = (__global const uint *)row;                                                       \
+  __global const half *ws = (__global const half *)(row + K / 2);                                             \
+  __global const uchar *wz = row + K / 2 + K / 64;                                                            \
+  QD_DECL(c)                                                                                                  \
+  QD_DECL(q)                                                                                                  \
+  for (uint k = (K0); k < (K1); k += 32) {                                                                    \
+    ushort a0[64], a1[64];                                                                                    \
+    intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)X, K * 2, T, ldx * 2, (int2)(k, t0), a0);      \
+    intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)X, K * 2, T, ldx * 2, (int2)(k, t0 + 32), a0 + 32); \
+    intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)X, K * 2, T, ldx * 2, (int2)(k + 16, t0), a1); \
+    intel_sub_group_2d_block_read_16b_32r16x1c((__global void *)X, K * 2, T, ldx * 2, (int2)(k + 16, t0 + 32), a1 + 32); \
+    const uint g = k / 128;                                                                                   \
+    int8 b0, b1;                                                                                              \
+    q4a_unit_b(vload4(0, wq + k / 8), (int)q4a_zero(wz, g), &b0, &b1);                                        \
+    QD_ALL(q, a0, b0)                                                                                         \
+    QD_ALL(q, a1, b1)                                                                                         \
+    if ((k + 32) % 128 == 0) {                                                                                \
+      const float sc = vload_half(g, ws);                                                                     \
+      QD_SCALE(sc)                                                                                            \
+    }                                                                                                         \
+  }
+
+#define QD_OUT_BF(i)                                                                                          \
+  {                                                                                                           \
+    float v[8];                                                                                               \
+    vstore8(c##i, 0, v);                                                                                      \
+    for (uint m = 0; m < 8; m++) {                                                                            \
+      const uint t = t0 + 8 * (i) + m;                                                                        \
+      if (t < T && n < N) Y[(ulong)t * ldy + n] = to_bf(v[m]);                                                \
+    }                                                                                                         \
+  }
+#define QD_OUT_SK(i)                                                                                          \
+  {                                                                                                           \
+    float v[8];                                                                                               \
+    vstore8(c##i, 0, v);                                                                                      \
+    for (uint m = 0; m < 8; m++) {                                                                            \
+      const uint t = t0 + 8 * (i) + m;                                                                        \
+      if (t < T && n < N) ps[(ulong)t * ldp + n] = v[m];                                                      \
+    }                                                                                                         \
+  }
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_dpas(__global const uchar *W, uint N, uint K, __global const ushort *X, uint ldx, uint T,
+                            __global ushort *Y, uint ldy) {
+  const uint gnn0 = (N + 255) / 256;
+  const uint gn = get_group_id(0) % gnn0, gt = get_group_id(0) / gnn0;
+  QD_BODY(0, K)
+  QD_OUT_BF(0) QD_OUT_BF(1) QD_OUT_BF(2) QD_OUT_BF(3) QD_OUT_BF(4) QD_OUT_BF(5) QD_OUT_BF(6) QD_OUT_BF(7)
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_dpas_sk(__global const uchar *W, uint N, uint K, uint S, __global const ushort *X, uint ldx,
+                               uint T, __global float *part, uint ldp) {
+  const uint gnn0 = (N + 255) / 256, gtt = (T + 63) / 64;
+  const uint g0 = get_group_id(0);
+  const uint sl = g0 / (gnn0 * gtt), r = g0 % (gnn0 * gtt);
+  const uint gn = r % gnn0, gt = r / gnn0;
+  const uint kl = K / S;
+  QD_BODY(sl * kl, (sl + 1) * kl)
+  __global float *ps = part + (ulong)sl * N;
+  QD_OUT_SK(0) QD_OUT_SK(1) QD_OUT_SK(2) QD_OUT_SK(3) QD_OUT_SK(4) QD_OUT_SK(5) QD_OUT_SK(6) QD_OUT_SK(7)
+}
+#endif
 #define MB 16  // activation rows per pass (accumulators per lane)
 
 // Same as the decode module's: the S split-K partials of element i summed in slice order.
@@ -107,9 +202,24 @@ __kernel void hc_up_mix_sk_m(__global const ushort *Wup, __global const float *p
       const uint q = sgi * 4 + rr;  // 0..63
       const uint s = q / 16, ii = q % 16;
       if (s < hc) {
-        __global const ushort *w = Wup + (ulong)(s * H + i0 + ii) * lr;
         float acc[MB];
         for (uint j = 0; j < MB; j++) acc[j] = 0.0f;
+#ifdef WQ4A
+        __global const uchar *qrow = q4a_row(Wup, s * H + i0 + ii, lr);
+        for (uint k = 0; k < lr; k += 128) {
+          const uint w = intel_sub_group_block_read((__global const uint *)qrow + k / 8);
+          const uint gq = k / 128;
+          float4 lo, hi;
+          q4z_x8(w, q4a_zero(qrow + lr / 2 + lr / 64, gq), &lo, &hi);
+          const float sc = vload_half(gq, (__global const half *)(qrow + lr / 2));
+          for (uint j = 0; j < mb; j++) {
+            __local const float *xk = &tl[j][k + 8 * lane];
+            acc[j] = fma(dot(lo, vload4(0, xk)) + dot(hi, vload4(0, xk + 4)), sc, acc[j]);
+          }
+        }
+        {
+#else
+        __global const ushort *w = Wup + (ulong)(s * H + i0 + ii) * lr;
         for (uint k = 0; k < lr; k += 128) {
           const ushort8 wv = intel_sub_group_block_read_us8(w + k);
           for (uint j = 0; j < mb; j++) {
@@ -125,6 +235,7 @@ __kernel void hc_up_mix_sk_m(__global const ushort *Wup, __global const float *p
             a = fma(bf(wv.s7), xk[112], a);
             acc[j] = a;
           }
+#endif
         }
         for (uint j = 0; j < mb; j++) {
           const float r = sub_group_reduce_add(acc[j]);
@@ -1983,7 +2094,11 @@ __kernel void moe_down_dpas3(__global const uint *W, __global const uchar *S, __
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void head_i8_amax_m(__global const uint *Q, __global const float *scale, __global const ushort *x, uint ldx,
                              uint N, uint K, uint n_valid, uint M, __global float *bv, __global uint *bi, uint ldb,
-                             __global ushort *lg, uint ldl) {
+                             __global ushort *lg, uint ldl
+#ifdef WQ4A
+                             , __global const float *zp
+#endif
+                             ) {
   __local float lv[16][8];
   __local uint li[16][8];
   const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
@@ -1992,24 +2107,31 @@ __kernel void head_i8_amax_m(__global const uint *Q, __global const float *scale
   if (n < N) {
     const uint kw = K / 4;
     __global const uint *row = Q + (ulong)n * kw;
+#ifdef WQ4A
+    const float z = zp[n];
+#define HQ4(W) (convert_float4(as_char4(W)) - z)
+#else
+#define HQ4(W) convert_float4(as_char4(W))
+#endif
     for (uint u = 0; u < kw; u += 128) {
       const uint8 w = intel_sub_group_block_read8(row + u);
       const uint b = u + lane;
 #define HSTEP(ACC, MI)                                                                                   \
       if (MI < M) {                                                                                      \
         __global const ushort *xr = x + (ulong)(MI) * ldx;                                               \
-        ACC += dot(convert_float4(as_char4(w.s0)), bf4(xr + 4 * (b + 16 * 0)));                          \
-        ACC += dot(convert_float4(as_char4(w.s1)), bf4(xr + 4 * (b + 16 * 1)));                          \
-        ACC += dot(convert_float4(as_char4(w.s2)), bf4(xr + 4 * (b + 16 * 2)));                          \
-        ACC += dot(convert_float4(as_char4(w.s3)), bf4(xr + 4 * (b + 16 * 3)));                          \
-        ACC += dot(convert_float4(as_char4(w.s4)), bf4(xr + 4 * (b + 16 * 4)));                          \
-        ACC += dot(convert_float4(as_char4(w.s5)), bf4(xr + 4 * (b + 16 * 5)));                          \
-        ACC += dot(convert_float4(as_char4(w.s6)), bf4(xr + 4 * (b + 16 * 6)));                          \
-        ACC += dot(convert_float4(as_char4(w.s7)), bf4(xr + 4 * (b + 16 * 7)));                          \
+        ACC += dot(HQ4(w.s0), bf4(xr + 4 * (b + 16 * 0)));                          \
+        ACC += dot(HQ4(w.s1), bf4(xr + 4 * (b + 16 * 1)));                          \
+        ACC += dot(HQ4(w.s2), bf4(xr + 4 * (b + 16 * 2)));                          \
+        ACC += dot(HQ4(w.s3), bf4(xr + 4 * (b + 16 * 3)));                          \
+        ACC += dot(HQ4(w.s4), bf4(xr + 4 * (b + 16 * 4)));                          \
+        ACC += dot(HQ4(w.s5), bf4(xr + 4 * (b + 16 * 5)));                          \
+        ACC += dot(HQ4(w.s6), bf4(xr + 4 * (b + 16 * 6)));                          \
+        ACC += dot(HQ4(w.s7), bf4(xr + 4 * (b + 16 * 7)));                          \
       }
       HSTEP(a0, 0) HSTEP(a1, 1) HSTEP(a2, 2) HSTEP(a3, 3) HSTEP(a4, 4) HSTEP(a5, 5) HSTEP(a6, 6) HSTEP(a7, 7)
 #undef HSTEP
     }
+#undef HQ4
   }
   const float accs[8] = {a0, a1, a2, a3, a4, a5, a6, a7};
   const float sc = n < N ? scale[n] : 0.0f;
@@ -2094,6 +2216,14 @@ __kernel void gemm_bf16_m4(__global const ushort *W, __global const ushort *X, _
                            uint M, uint ldx, uint ldy) {
   const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
   if (n >= N) return;
+#ifdef WQ4A
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  q4a_dot_m(q4a_row(W, n, K), K, X, ldx, M, 0, K, acc);
+  float a0 = acc[0];
+  float a1 = acc[1];
+  float a2 = acc[2];
+  float a3 = acc[3];
+#else
   __global const ushort *w = W + (ulong)n * K;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   for (uint k = 0; k < K; k += 128) {
@@ -2103,6 +2233,7 @@ __kernel void gemm_bf16_m4(__global const ushort *W, __global const ushort *X, _
     if (M > 2) FMA8(a2, X + 2 * ldx + k)
     if (M > 3) FMA8(a3, X + 3 * ldx + k)
   }
+#endif
   const bool l0 = get_sub_group_local_id() == 0;
   float r = sub_group_reduce_add(a0);
   if (l0) Y[n] = to_bf(r);
@@ -2118,6 +2249,14 @@ __kernel void gemm_bf16_sk_m4(__global const ushort *W, __global const ushort *X
   if (sg >= NR * S) return;
   const uint n = sg % NR, s = sg / NR;
   const uint kl = K / S, k0 = s * kl;
+#ifdef WQ4A
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  q4a_dot_m(q4a_row(W, n, K), K, X, ldx, M, k0, k0 + kl, acc);
+  float a0 = acc[0];
+  float a1 = acc[1];
+  float a2 = acc[2];
+  float a3 = acc[3];
+#else
   __global const ushort *w = W + (ulong)n * K;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
   for (uint k = k0; k < k0 + kl; k += 128) {
@@ -2127,6 +2266,7 @@ __kernel void gemm_bf16_sk_m4(__global const ushort *W, __global const ushort *X
     if (M > 2) FMA8(a2, X + 2 * ldx + k)
     if (M > 3) FMA8(a3, X + 3 * ldx + k)
   }
+#endif
   const bool l0 = get_sub_group_local_id() == 0;
   const ulong o = (ulong)s * N + n;
   float r = sub_group_reduce_add(a0);
@@ -2281,6 +2421,18 @@ __kernel void gemm_bf16_m8(__global const ushort *W, __global const ushort *X, _
                            uint M, uint ldx, uint ldy) {
   const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
   if (n >= N) return;
+#ifdef WQ4A
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  q4a_dot_m(q4a_row(W, n, K), K, X, ldx, M, 0, K, acc);
+  float a0 = acc[0];
+  float a1 = acc[1];
+  float a2 = acc[2];
+  float a3 = acc[3];
+  float a4 = acc[4];
+  float a5 = acc[5];
+  float a6 = acc[6];
+  float a7 = acc[7];
+#else
   __global const ushort *w = W + (ulong)n * K;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   for (uint k = 0; k < K; k += 128) {
@@ -2294,6 +2446,7 @@ __kernel void gemm_bf16_m8(__global const ushort *W, __global const ushort *X, _
     if (M > 6) FMA8(a6, X + 6 * ldx + k)
     if (M > 7) FMA8(a7, X + 7 * ldx + k)
   }
+#endif
   const bool l0 = get_sub_group_local_id() == 0;
   float r;
   if (M > 0) { r = sub_group_reduce_add(a0); if (l0) Y[0 * ldy + n] = to_bf(r); }
@@ -2313,6 +2466,18 @@ __kernel void gemm_bf16_sk_m8(__global const ushort *W, __global const ushort *X
   if (sg >= NR * S) return;
   const uint n = sg % NR, s = sg / NR;
   const uint kl = K / S, k0 = s * kl;
+#ifdef WQ4A
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  q4a_dot_m(q4a_row(W, n, K), K, X, ldx, M, k0, k0 + kl, acc);
+  float a0 = acc[0];
+  float a1 = acc[1];
+  float a2 = acc[2];
+  float a3 = acc[3];
+  float a4 = acc[4];
+  float a5 = acc[5];
+  float a6 = acc[6];
+  float a7 = acc[7];
+#else
   __global const ushort *w = W + (ulong)n * K;
   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
   for (uint k = k0; k < k0 + kl; k += 128) {
@@ -2326,6 +2491,7 @@ __kernel void gemm_bf16_sk_m8(__global const ushort *W, __global const ushort *X
     if (M > 6) FMA8(a6, X + 6 * ldx + k)
     if (M > 7) FMA8(a7, X + 7 * ldx + k)
   }
+#endif
   const bool l0 = get_sub_group_local_id() == 0;
   const ulong o = (ulong)s * N + n;
   float r;

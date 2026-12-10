@@ -121,7 +121,13 @@ impl<'g> Engine<'g> {
     pub fn enable_prefill(&mut self, m_max: usize) -> Result<()> {
         let gpu = self.gpu;
         let c = &self.m.cfg;
+        let q4a = !self.w.q4a.is_empty();
         let module = match (kv8(), kv_cpu_mode()) {
+            (_, KvMode::Cpu | KvMode::CpuCheck) if q4a => {
+                anyhow::ensure!(m_max + 2 * c.indexer_compress_ratio as usize <= crate::engine::IKRAW_RING, "prefill chunk {m_max} too large for the indexer raw-key ring");
+                gpu.module(kernels::QWEN4_PREFILL_KV8_RING_Q4A, "qwen4_prefill_kv8_ring_q4a")?
+            }
+            (true, _) if q4a => gpu.module(kernels::QWEN4_PREFILL_KV8_Q4A, "qwen4_prefill_kv8_q4a")?,
             (_, KvMode::Cpu | KvMode::CpuCheck) => {
                 // a chunk writes and compresses its rows' raw keys within the ring (+ the open block before it)
                 anyhow::ensure!(m_max + 2 * c.indexer_compress_ratio as usize <= crate::engine::IKRAW_RING, "prefill chunk {m_max} too large for the indexer raw-key ring");
@@ -149,7 +155,8 @@ impl<'g> Engine<'g> {
             // default: 32 k per step with 2-step prefetch, 16 sub-groups per work-group (best measured)
             _ => (kernels::QWEN4_PREFILL_XMX_K32G16, (64, 32, 16)),
         };
-        let module_gemm = gpu.module(gbin, "qwen4_prefill_gemm")?;
+        // Q4A weights: the Q4A DPAS GEMMs (their gemm3 kernels stay BF16: the vision tower's linears)
+        let module_gemm = if q4a { gpu.module(kernels::QWEN4_PREFILL_GEMM_Q4A, "qwen4_prefill_gemm_q4a")? } else { gpu.module(gbin, "qwen4_prefill_gemm")? };
         // experts in the non-MXFP8 formats (int4 checkpoint): verify / chunk kernels
         let module_moe = gpu.module(kernels::QWEN4_MOE, "qwen4_moe")?;
         let module_moe_xmx = gpu.module(kernels::QWEN4_MOE_XMX, "qwen4_moe_xmx")?;
@@ -163,6 +170,12 @@ impl<'g> Engine<'g> {
             let km = if n.starts_with("gemm_dpas") || n.starts_with("gemm2_dpas") || n.starts_with("gemm3_dpas") { &module_gemm } else if XMX.contains(&n) { &module_xmx } else { &module };
             kern.insert(n, km.kernel(n)?);
         }
+        if q4a {
+            for n in ["gemm_q4a_dpas", "gemm_q4a_dpas_sk"] {
+                kern.insert(n, module_gemm.kernel(n)?);
+            }
+            kern.insert("ple_gather_m_i8", module.kernel("ple_gather_m_i8")?);
+        }
         for n in ["moe_gate_up_g4_i4", "moe_down_g4_i4", "moe_gate_up_g8_i4", "moe_down_g8_i4", "moe_gate_up_g4_bf", "moe_down_g4_bf",
                   "moe_gate_up_g8_bf", "moe_down_g8_bf", "ple_gather_m_bf16", "moe_act_f32"] {
             kern.insert(n, module_moe.kernel(n)?);
@@ -171,7 +184,13 @@ impl<'g> Engine<'g> {
             kern.insert(n, module_moe_xmx.kernel(n)?);
         }
         let module_moe_t = if let Some(o) = self.off.as_ref() {
-            let mt = if o.group == 32 { gpu.module(kernels::QWEN4_MOE_T_G32, "qwen4_moe_t_g32")? } else { gpu.module(kernels::QWEN4_MOE_T, "qwen4_moe_t")? };
+            let mt = if o.asym {
+                gpu.module(kernels::QWEN4_MOE_T_ZP, "qwen4_moe_t_zp")?
+            } else if o.group == 32 {
+                gpu.module(kernels::QWEN4_MOE_T_G32, "qwen4_moe_t_g32")?
+            } else {
+                gpu.module(kernels::QWEN4_MOE_T, "qwen4_moe_t")?
+            };
             for n in ["moe_gate_up_g4_i4_t", "moe_down_g4_i4_t", "moe_gate_up_g8_i4_t", "moe_down_g8_i4_t"] {
                 let k = mt.kernel(n)?;
                 k.set_indirect_access()?; // the experts are read through the table
@@ -182,7 +201,13 @@ impl<'g> Engine<'g> {
             None
         };
         let module_moe_xmx_t = if let Some(o) = self.off.as_ref() {
-            let mt = if o.group == 32 { gpu.module(kernels::QWEN4_MOE_XMX_T_G32, "qwen4_moe_xmx_t_g32")? } else { gpu.module(kernels::QWEN4_MOE_XMX_T, "qwen4_moe_xmx_t")? };
+            let mt = if o.asym {
+                gpu.module(kernels::QWEN4_MOE_XMX_T_ZP, "qwen4_moe_xmx_t_zp")?
+            } else if o.group == 32 {
+                gpu.module(kernels::QWEN4_MOE_XMX_T_G32, "qwen4_moe_xmx_t_g32")?
+            } else {
+                gpu.module(kernels::QWEN4_MOE_XMX_T, "qwen4_moe_xmx_t")?
+            };
             for n in ["moe_gu_dpas_i4_t", "moe_down_dpas_i4_t"] {
                 let k = mt.kernel(n)?;
                 k.set_indirect_access()?; // the experts are read through the table
@@ -380,6 +405,16 @@ impl<'g> Engine<'g> {
     /// gemm with explicit row strides (elements), e.g. a [M][hc][H] buffer as M*hc rows of H.
     #[allow(clippy::too_many_arguments)]
     fn gemm_ld(&self, w: Arg, x: &str, ldx: usize, y: &str, ldy: usize, n: u32, k: u32, m: usize) -> Result<()> {
+        if !self.w.q4a.is_empty() && m > 8 {
+            // Q4A weights: the Q4A DPAS GEMM (64 rows x 256 columns per work-group)
+            anyhow::ensure!(self.dpas(), "OpenVINO int4 checkpoints need the DPAS prefill GEMMs (unset Q4_PF_DPAS=0)");
+            return self.plaunch(
+                "gemm_q4a_dpas",
+                &[w, Arg::U32(n), Arg::U32(k), self.pr16(x, 0), Arg::U32(ldx as u32), Arg::U32(m as u32), self.pr16(y, 0), Arg::U32(ldy as u32)],
+                n.div_ceil(256) * (m as u32).div_ceil(64),
+                256,
+            );
+        }
         if self.dpas() && std::env::var("Q4_PF_GEMM3").map_or(true, |v| v != "0") {
             return self.plaunch(
                 "gemm3_dpas_bf16",
@@ -460,6 +495,15 @@ impl<'g> Engine<'g> {
     /// Split-K partials of the chunk's rows into part[m] (stride n, s slices).
     fn gemm_sk(&self, w: Arg, x: &str, n: u32, k: u32, s: u32, m: usize) -> Result<()> {
         let ldx = self.prefill.as_ref().unwrap().bufs[x].1 / 2;
+        if !self.w.q4a.is_empty() && m > 8 {
+            anyhow::ensure!(self.dpas(), "OpenVINO int4 checkpoints need the DPAS prefill GEMMs (unset Q4_PF_DPAS=0)");
+            return self.plaunch(
+                "gemm_q4a_dpas_sk",
+                &[w, Arg::U32(n), Arg::U32(k), Arg::U32(s), self.pr16(x, 0), Arg::U32(ldx as u32), Arg::U32(m as u32), self.pr("part", 0, 0, 4), Arg::U32(PS as u32)],
+                s * n.div_ceil(256) * (m as u32).div_ceil(64),
+                256,
+            );
+        }
         if self.dpas() && std::env::var("Q4_PF_GEMM3").map_or(true, |v| v != "0") {
             return self.plaunch(
                 "gemm3_dpas_sk",
@@ -1417,14 +1461,13 @@ impl<'g> Engine<'g> {
             } else {
                 None
             };
-            self.plaunch(
-                "head_i8_amax_m",
-                &[Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.pr16("mixed", 0), Arg::U32(self.ld("mixed", 2)), Arg::U32(gpu_rows), Arg::U32(h), Arg::U32(tokenizer_first_unused()), Arg::U32(m as u32),
+            let mut args = vec![Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.pr16("mixed", 0), Arg::U32(self.ld("mixed", 2)), Arg::U32(gpu_rows), Arg::U32(h), Arg::U32(tokenizer_first_unused()), Arg::U32(m as u32),
                   Arg::Ptr(sn.bv.ptr), Arg::Ptr(sn.bi.ptr), Arg::U32(ng),
-                  if self.batch_logits.get() { Arg::Ptr(self.bufs["blogits"].ptr) } else { Arg::Ptr(std::ptr::null()) }, Arg::U32(c.vocab_size)],
-                ng_gpu,
-                256,
-            )?;
+                  if self.batch_logits.get() { Arg::Ptr(self.bufs["blogits"].ptr) } else { Arg::Ptr(std::ptr::null()) }, Arg::U32(c.vocab_size)];
+            if let Some(z) = &hq.zp {
+                args.push(Arg::Ptr(z.ptr));
+            }
+            self.plaunch("head_i8_amax_m", &args, ng_gpu, 256)?;
             let nres = if let Some((_, ec)) = hev {
                 self.target().wait_events(&[ec])?;
                 ng_gpu + 1
@@ -2172,7 +2215,7 @@ impl<'g> Engine<'g> {
         let (h, hc, pe) = (c.hidden_size, c.hc_count, c.ple_embed_dim);
         let width = pe / 16;
         self.plaunch(
-            if self.w.ngram_bf16 { "ple_gather_m_bf16" } else { "ple_gather_m" },
+            if self.w.ngram_i8 { "ple_gather_m_i8" } else if self.w.ngram_bf16 { "ple_gather_m_bf16" } else { "ple_gather_m" },
             &[if self.w.ple_map.is_some() { self.pr("ple_stage", 0, 0, 1) } else { Arg::Ptr(self.w.at(&self.w.ngram)) },
               if self.w.ple_map.is_some() { self.pr("ple_stage_s", 0, 0, 1) } else { Arg::Ptr(self.w.at(&self.w.ngram_scale)) },
               if self.w.ple_map.is_some() { self.pr("ple_ids", 0, 0, 8) } else { self.pr("ple_rows", 0, 0, 8) }, Arg::U32(self.ld("ple_rows", 8)), self.pr16("ple_emb", 0), Arg::U32(self.ld("ple_emb", 2)),
