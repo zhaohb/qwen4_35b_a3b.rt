@@ -1635,6 +1635,72 @@ __kernel void hc_inject_norm_moe(__global ushort *R, __global const ushort *y, _
                                  float eps) {
   const uint s = get_group_id(0);
   const uint t = get_local_id(0), nt = get_local_size(0);
+#ifdef WQ4A
+  if (k == 8 && H == 4 * nt) {
+    // the 8 expert rows in expert-id order (distinct ids: a sorting network gives the insertion sort's order), then
+    // all loads of the thread's 4 elements before the arithmetic
+    uint id[8];
+    __global const ushort *yp[8];
+    for (uint q = 0; q < 8; q++) {
+      id[q] = ids[q];
+      yp[q] = y + q * H;
+    }
+#define HCS(a, b)                                  \
+  if (id[a] > id[b]) {                             \
+    const uint ti = id[a];                         \
+    id[a] = id[b];                                 \
+    id[b] = ti;                                    \
+    __global const ushort *tp = yp[a];             \
+    yp[a] = yp[b];                                 \
+    yp[b] = tp;                                    \
+  }
+    HCS(0, 2);
+    HCS(1, 3);
+    HCS(4, 6);
+    HCS(5, 7);
+    HCS(0, 4);
+    HCS(1, 5);
+    HCS(2, 6);
+    HCS(3, 7);
+    HCS(0, 1);
+    HCS(2, 3);
+    HCS(4, 5);
+    HCS(6, 7);
+    HCS(2, 4);
+    HCS(3, 5);
+    HCS(1, 4);
+    HCS(3, 6);
+    HCS(1, 2);
+    HCS(3, 4);
+    HCS(5, 6);
+#undef HCS
+    const float sgv = rbf(sigmoid_f(bf(sg[0])));
+    const float is = bf(inj[s]);
+    float yv[4][8], sh[4], rv[4], wv[4];
+    for (uint j = 0; j < 4; j++) {
+      const uint i = t + j * nt;
+      for (uint q = 0; q < 8; q++) yv[j][q] = bf(yp[q][i]);
+      sh[j] = bf(shared[i]);
+      rv[j] = bf(R[(ulong)s * H + i]);
+      wv[j] = wnext ? bf(wnext[(ulong)s * H + i]) : 0.0f;
+    }
+    float vals[4];
+    float ss = 0.0f;
+    for (uint j = 0; j < 4; j++) {
+      float acc = 0.0f;
+      for (uint q = 0; q < 8; q++) acc = rbf(acc + yv[j][q]);
+      const float ov = rbf(acc + rbf(sgv * sh[j]));
+      const float r = rbf(rv[j] + rbf(ov * is));
+      R[(ulong)s * H + t + j * nt] = to_bf(r);
+      vals[j] = r;
+      ss = fma(r, r, ss);
+    }
+    if (!wnext) return;
+    const float rs = rsqrt(work_group_reduce_add(ss) / (float)H + eps);
+    for (uint j = 0; j < 4; j++) nout[(ulong)s * H + t + j * nt] = to_bf(vals[j] * rs * (1.0f + wv[j]));
+    return;
+  }
+#endif
   uint order[16];
   for (uint e = 0; e < k; e++) order[e] = e;
   for (uint a = 1; a < k; a++)
@@ -1673,6 +1739,39 @@ __kernel void hc_inject_norm_ws(__global ushort *R, __global const float *part, 
   const uint s = get_group_id(0);
   const uint t = get_local_id(0), nt = get_local_size(0);
   const float is = bf(inj[s]);
+#ifdef WQ4A
+  if ((S == 4 || S == 0) && H == 4 * nt) {
+    // all loads of the thread's 4 elements before the arithmetic (sum_parts' order kept)
+    float pv[4][4], rv[4], wv[4];
+    for (uint j = 0; j < 4; j++) {
+      const uint i = t + j * nt;
+      if (S == 4)
+        for (uint p = 0; p < 4; p++) pv[j][p] = part[(ulong)p * H + i];
+      else
+        pv[j][0] = bf(o[i]);
+      rv[j] = bf(R[(ulong)s * H + i]);
+      wv[j] = wnext ? bf(wnext[(ulong)s * H + i]) : 0.0f;
+    }
+    float vals[4];
+    float ss = 0.0f;
+    for (uint j = 0; j < 4; j++) {
+      float ov = pv[j][0];
+      if (S == 4) {
+        float v = 0.0f;
+        for (uint p = 0; p < 4; p++) v += pv[j][p];
+        ov = rbf(v);
+      }
+      const float r = rbf(rv[j] + rbf(ov * is));
+      R[(ulong)s * H + t + j * nt] = to_bf(r);
+      vals[j] = r;
+      ss = fma(r, r, ss);
+    }
+    if (!wnext) return;
+    const float rs = rsqrt(work_group_reduce_add(ss) / (float)H + eps);
+    for (uint j = 0; j < 4; j++) nout[(ulong)s * H + t + j * nt] = to_bf(vals[j] * rs * (1.0f + wv[j]));
+    return;
+  }
+#endif
   float vals[8];
   float ss = 0.0f;
   uint j = 0;
