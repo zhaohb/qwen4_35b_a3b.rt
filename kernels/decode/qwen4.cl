@@ -56,15 +56,20 @@ inline float q4a_dot(__global const uchar *row, uint K, __global const ushort *x
   uint k = k0;
   for (; k + 1024 <= k1; k += 1024) {
     const uint8 w = intel_sub_group_block_read8(q + k / 8);
-#define QSTEP(J, WJ)                                                                          \
+    // the 8 groups' scales and zero points in one load each
+    const float8 sv = vload_half8(0, s + k / 128);
+    const uchar4 zv = vload4(0, zb + k / 256);
+    const float zf[8] = {(float)(zv.x & 15), (float)(zv.x >> 4), (float)(zv.y & 15), (float)(zv.y >> 4),
+                         (float)(zv.z & 15), (float)(zv.z >> 4), (float)(zv.w & 15), (float)(zv.w >> 4)};
+#define QSTEP(J, WJ, SJ)                                                                      \
   {                                                                                           \
-    const uint g = k / 128 + (J);                                                             \
     __global const ushort *xk = x + k + 128 * (J) + 8 * lane;                                 \
     float4 lo, hi;                                                                            \
-    q4z_x8(WJ, q4a_zero(zb, g), &lo, &hi);                                                    \
-    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), vload_half(g, s), acc);        \
+    q4z_x8(WJ, zf[J], &lo, &hi);                                                              \
+    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), SJ, acc);                      \
   }
-    QSTEP(0, w.s0) QSTEP(1, w.s1) QSTEP(2, w.s2) QSTEP(3, w.s3) QSTEP(4, w.s4) QSTEP(5, w.s5) QSTEP(6, w.s6) QSTEP(7, w.s7)
+    QSTEP(0, w.s0, sv.s0) QSTEP(1, w.s1, sv.s1) QSTEP(2, w.s2, sv.s2) QSTEP(3, w.s3, sv.s3)
+    QSTEP(4, w.s4, sv.s4) QSTEP(5, w.s5, sv.s5) QSTEP(6, w.s6, sv.s6) QSTEP(7, w.s7, sv.s7)
 #undef QSTEP
   }
   for (; k < k1; k += 128) {
@@ -1149,6 +1154,37 @@ __kernel void hc_up_mix_sk(__global const ushort *Wup, __global const float *par
         acc = fma(bf(wv.s5), xk[80], acc);
         acc = fma(bf(wv.s6), xk[96], acc);
         acc = fma(bf(wv.s7), xk[112], acc);
+      }
+      acc = sub_group_reduce_add(acc);
+      if (lane == 0) g[q / 16][q % 16] = rbf(sigmoid_f(rbf(acc)));
+    }
+  } else
+#endif
+#ifdef WQ4A
+  // lr == 256 (two groups per row), hc == 4, 16 columns: 4 rows per sub-group, every word, scale and zero point
+  // loaded first so the 8 loads are in flight together
+  if (lr == 256 && hc == 4 && cols == 16) {
+    uint wa[4][2];
+    float sa[4][2], za[4][2];
+    for (uint rr = 0; rr < 4; rr++) {
+      const uint q = sgi * 4 + rr;
+      __global const uchar *row = q4a_row(Wup, (q / 16) * H + i0 + q % 16, 256);
+      wa[rr][0] = intel_sub_group_block_read((__global const uint *)row);
+      wa[rr][1] = intel_sub_group_block_read((__global const uint *)row + 16);
+      sa[rr][0] = vload_half(0, (__global const half *)(row + 128));
+      sa[rr][1] = vload_half(1, (__global const half *)(row + 128));
+      const uchar zz = row[132];
+      za[rr][0] = (float)(zz & 15);
+      za[rr][1] = (float)(zz >> 4);
+    }
+    for (uint rr = 0; rr < 4; rr++) {
+      const uint q = sgi * 4 + rr;
+      float acc = 0.0f;
+      for (uint kb = 0; kb < 2; kb++) {
+        __local const float *xk = tl + 128 * kb + 8 * lane;
+        float4 lo, hi;
+        q4z_x8(wa[rr][kb], za[rr][kb], &lo, &hi);
+        acc = fma(dot(lo, vload4(0, xk)) + dot(hi, vload4(0, xk + 4)), sa[rr][kb], acc);
       }
       acc = sub_group_reduce_add(acc);
       if (lane == 0) g[q / 16][q % 16] = rbf(sigmoid_f(rbf(acc)));

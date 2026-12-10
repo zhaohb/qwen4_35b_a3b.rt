@@ -368,7 +368,7 @@ impl<'g> Engine<'g> {
         self.hc_norm(&format!("{p}.attn_hyper_connection"))?;
         self.hc_pre(&format!("{p}.attn_hyper_connection"), true)?;
         self.attn(p, l, rot, eps)?;
-        self.inject_norm(OUT_SK, "o", Some(&format!("{p}.mlp_hyper_connection")))?;
+        self.inject_norm(self.out_sk, "o", Some(&format!("{p}.mlp_hyper_connection")))?;
         self.hc_pre(&format!("{p}.mlp_hyper_connection"), true)?;
         self.moe(p, l)?;
         if self.combine_in_inject {

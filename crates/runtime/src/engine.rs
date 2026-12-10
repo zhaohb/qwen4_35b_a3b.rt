@@ -192,6 +192,10 @@ pub struct Engine<'g> {
     upmix_sk: bool,
     /// Output columns per hc_up_mix_sk work-group (Q4_UPMIX_COLS: 4, 8 or 16).
     upmix_cols: u32,
+    /// K slices of the decode out_proj / o_proj GEMV (Q4_OUT_SK, default OUT_SK) and of the hyper-connection
+    /// down||inject GEMV feeding hc_up_mix_sk (Q4_HC_SK, default hc).
+    pub(crate) out_sk: u32,
+    hc_sk: u32,
     /// moe_combine folded into the following inject+norm (Q4_COMBINE_V1=1: separate kernel).
     combine_in_inject: bool,
     recording: std::cell::Cell<bool>,
@@ -447,6 +451,7 @@ impl<'g> Engine<'g> {
         let ngram_off = read_i64(&format!("{pe}.ngram_heads_offsets"))?;
         let ngram_vocab = read_i64(&format!("{pe}.ngram_heads_vocab_sizes"))?;
         let list = gpu.immediate_list()?;
+        let hc_default = c.hc_count;
         let mut e = Engine {
             gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
@@ -471,6 +476,8 @@ impl<'g> Engine<'g> {
             vpoints_used: std::cell::Cell::new(0),
             combine_in_inject: std::env::var("Q4_COMBINE_V1").map_or(true, |v| v != "1"),
             upmix_sk: std::env::var("Q4_UPMIX_V1").map_or(true, |v| v != "1"),
+            out_sk: std::env::var("Q4_OUT_SK").ok().and_then(|v| v.parse().ok()).filter(|s| [1, 2, 4, 8].contains(s)).unwrap_or(OUT_SK),
+            hc_sk: std::env::var("Q4_HC_SK").ok().and_then(|v| v.parse().ok()).filter(|s| [1, 2, 4, 8, 16].contains(s)).unwrap_or(hc_default),
             upmix_cols: std::env::var("Q4_UPMIX_COLS").ok().and_then(|v| v.parse().ok()).filter(|c| [4, 8, 16].contains(c)).unwrap_or(16),
             recording: std::cell::Cell::new(false),
             rec_names: vec![],
@@ -1202,17 +1209,19 @@ impl<'g> Engine<'g> {
         // n = hc_norm(R) was produced by the previous inject (or an explicit rmsnorm); plain split-K GEMV.
         let _ = eps;
         let hfrac = self.split.as_ref().map_or(0.0, |s| s.hc_frac);
+        // slices: hc, or Q4_HC_SK when hc_up_mix_sk sums the partials (it takes the count)
+        let sk = if self.upmix_sk && hfrac == 0.0 { self.hc_sk } else { hc };
         let stride = if self.upmix_sk && hfrac > 0.0 {
             self.gemv_sk_split(wraw, "n", nrows, hc * h, hc, hfrac)?
         } else {
-            self.gemv_sk(w, self.p("n"), nrows, hc * h, hc)?;
+            self.gemv_sk(w, self.p("n"), nrows, hc * h, sk)?;
             nrows
         };
         if self.upmix_sk {
             // hc_down_act_sk folded into the up/mix prologue
             return self.launch(
                 "hc_up_mix_sk",
-                &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.p("part"), Arg::U32(hc), self.p("n"), self.p("mixed"), self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(ninj), Arg::U32(stride), Arg::U32(self.upmix_cols)],
+                &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.p("part"), Arg::U32(sk), self.p("n"), self.p("mixed"), self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(ninj), Arg::U32(stride), Arg::U32(self.upmix_cols)],
                 h / self.upmix_cols,
                 256,
             );
@@ -1457,7 +1466,7 @@ impl<'g> Engine<'g> {
                 LayerKind::Attn => self.attn(&p, l, rot, eps)?,
             }
             // inject the mixer output, then the norm of the mlp gated residual.
-            self.inject_norm(OUT_SK, "o", Some(&format!("{p}.mlp_hyper_connection")))?;
+            self.inject_norm(self.out_sk, "o", Some(&format!("{p}.mlp_hyper_connection")))?;
             self.hc_pre(&format!("{p}.mlp_hyper_connection"), true)?;
             self.moe(&p, l)?;
             // inject the MoE output, then the norm the next consumer of R needs (none before the PLE layer).
@@ -1547,7 +1556,7 @@ impl<'g> Engine<'g> {
         )?;
         self.launch("gdn_gated_norm", &[self.p("core"), z, self.wp(&format!("{a}.norm.weight"))?, self.p("gated"), Arg::F32(eps)], nv, 128)?;
         let ofrac = self.split.as_ref().map_or(0.0, |s| s.out_frac);
-        self.gemv_sk_split(self.w.ptr(&format!("{a}.out_proj.weight"))?, "gated", h, nv * 128, OUT_SK, ofrac)?;
+        self.gemv_sk_split(self.w.ptr(&format!("{a}.out_proj.weight"))?, "gated", h, nv * 128, self.out_sk, ofrac)?;
         Ok(())
     }
 
@@ -1599,7 +1608,7 @@ impl<'g> Engine<'g> {
         self.launch("attn_decode", &[self.p("qout"), kc, vc, sel, self.p("pscr"), self.p("gate"), self.p("attn"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), self.p("ctl")], nh, 256)?;
         self.launch("attn_pv", &[vc, sel, self.p("pscr"), self.p("gate"), self.p("attn"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), self.p("ctl")], nh * hd / 64, 64)?;
         let ofrac = self.split.as_ref().map_or(0.0, |s| s.out_frac);
-        self.gemv_sk_split(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, ofrac)?;
+        self.gemv_sk_split(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, self.out_sk, ofrac)?;
         Ok(())
     }
 
