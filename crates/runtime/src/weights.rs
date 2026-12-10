@@ -116,6 +116,8 @@ pub struct PleMap {
 struct PlePool {
     slots: Vec<std::sync::Arc<PleSlot>>,
     left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// An event (`*const ze::Event`) the reader finishing a batch last signals (0: none).
+    done_ev: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// One reader's reads: (file, offset, destination, bytes) each, or None.
@@ -129,11 +131,12 @@ struct PleSlot {
 impl PlePool {
     fn start(map: *const PleMap) -> PlePool {
         let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done_ev = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let map = map as usize;
         let slots = (0..PLE_READERS)
             .map(|rd| {
                 let slot = std::sync::Arc::new(PleSlot { job: std::sync::Mutex::new(None), cv: std::sync::Condvar::new() });
-                let (s, left) = (slot.clone(), left.clone());
+                let (s, left, done_ev) = (slot.clone(), left.clone(), done_ev.clone());
                 std::thread::Builder::new()
                     .name(format!("ple-reader-{rd}"))
                     .spawn(move || loop {
@@ -151,13 +154,19 @@ impl PlePool {
                         for &(f, off, d, n) in &job {
                             m.read_unbuffered(f, rd, off, d as *mut u8, n);
                         }
-                        left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        if left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                            let ev = done_ev.swap(0, std::sync::atomic::Ordering::AcqRel);
+                            if ev != 0 {
+                                // the engine keeps the event alive until the step's fence
+                                let _ = unsafe { &*(ev as *const ze::Event<'_>) }.host_signal();
+                            }
+                        }
                     })
                     .expect("PLE reader thread");
                 slot
             })
             .collect();
-        PlePool { slots, left }
+        PlePool { slots, left, done_ev }
     }
 }
 
@@ -235,8 +244,14 @@ impl PleMap {
     /// Copies the rows of `jobs` (row, destination, scale destination); on Windows on PLE_READERS threads for a
     /// chunk's rows (16 per token).
     pub fn copy_rows(&self, jobs: &[(u64, usize, usize)]) {
+        self.copy_rows_ev(jobs, None)
+    }
+
+    /// copy_rows; with `done` the call returns once the reads are handed out (Windows pool) and `done` is signalled
+    /// when the last one finished (elsewhere: after the copies).
+    pub fn copy_rows_ev(&self, jobs: &[(u64, usize, usize)], done: Option<&ze::Event<'_>>) {
         #[cfg(not(unix))]
-        if std::env::var("Q4_PLE_POOL").map_or(true, |v| v != "0") {
+        if std::env::var("Q4_PLE_POOL").map_or(true, |v| v != "0") && !jobs.is_empty() {
             // the reads (rows and scales) dealt round-robin to the pool's readers, all readers in flight together
             let pool = self.pool.get_or_init(|| PlePool::start(self as *const PleMap));
             let mut reads = vec![];
@@ -253,16 +268,30 @@ impl PleMap {
             for (i, r) in reads.into_iter().enumerate() {
                 per[i % nr].push(r);
             }
+            // (a previous batch is complete: callers wait for it, or for its event before the next step)
+            while pool.left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                std::hint::spin_loop();
+            }
+            pool.done_ev.store(done.map_or(0, |e| e as *const ze::Event<'_> as usize), std::sync::atomic::Ordering::Release);
             pool.left.store(nr, std::sync::atomic::Ordering::Release);
             for (slot, job) in pool.slots.iter().zip(per) {
                 *slot.job.lock().unwrap() = Some(job);
                 slot.cv.notify_one();
             }
-            while pool.left.load(std::sync::atomic::Ordering::Acquire) > 0 {
-                std::hint::spin_loop();
+            if done.is_none() {
+                while pool.left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    std::hint::spin_loop();
+                }
             }
             return;
         }
+        self.copy_rows_sync(jobs);
+        if let Some(e) = done {
+            let _ = e.host_signal();
+        }
+    }
+
+    fn copy_rows_sync(&self, jobs: &[(u64, usize, usize)]) {
         #[cfg(not(unix))]
         if jobs.len() >= 64 {
             let per = jobs.len().div_ceil(PLE_READERS);

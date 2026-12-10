@@ -154,6 +154,8 @@ pub struct Engine<'g> {
     /// Hang probe (Q4_HANG_PROBE=1): a completion event on every immediate-list launch, with its name and arguments,
     /// so a synchronisation that times out names the first launch that has not finished.
     probe: Option<(ze::EventPool<'g>, Vec<ze::Event<'g>>)>,
+    /// Windows decode: signalled when the step's PLE rows are staged (read after the submit; Q4_PLE_OVERLAP=0: off).
+    ple_ev: Option<(ze::Event<'g>, ze::EventPool<'g>)>,
     probe_log: std::cell::RefCell<Vec<(&'static str, String)>>,
     pub prof: std::collections::BTreeMap<&'static str, (u64, f64)>,
     /// Q4_TIMELINE=1: idle gaps between consecutive kernels per (previous, next) kernel name (count, ns), and the
@@ -482,7 +484,7 @@ impl<'g> Engine<'g> {
             gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, _module_bf: module_bf, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
             inv_freq, pos: 0, history: vec![], policy: policy::DraftPolicy::new(), draft_dv: std::cell::Cell::new(std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)), draft_dv_last: std::cell::Cell::new(32768), ngram_mult, ngram_off, ngram_vocab, max_ctx,
-            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), timeline: Default::default(), timeline_tot: (0, 0.0, 0.0), host_phases: Default::default(), host_last: std::cell::Cell::new(None), spec_times: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
+            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), timeline: Default::default(), timeline_tot: (0, 0.0, 0.0), host_phases: Default::default(), host_last: std::cell::Cell::new(None), spec_times: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, ple_ev: None, probe_log: std::cell::RefCell::new(vec![]),
             moe_v1: std::env::var("Q4_MOE_V1").is_ok(),
             replay: std::env::var("Q4_EAGER").is_err(),
             head_i8: None,
@@ -525,6 +527,12 @@ impl<'g> Engine<'g> {
                 std::fs::write(format!("{dir}/head_q.i8"), h.q.as_slice::<u8>())?;
                 std::fs::write(format!("{dir}/head_scale.f32"), h.scale.as_slice::<u8>())?;
             }
+        }
+        if cfg!(windows) && e.w.ple_map.is_some() && std::env::var("Q4_PLE_OVERLAP").map_or(true, |v| v != "0") {
+            let pool = gpu.event_pool(1, false)?;
+            let pool: ze::EventPool<'g> = unsafe { std::mem::transmute(pool) };
+            let ev = unsafe { &*(&pool as *const ze::EventPool<'g>) }.event(0)?;
+            e.ple_ev = Some((ev, pool));
         }
         if std::env::var("Q4_HANG_PROBE").is_ok_and(|v| v == "1") {
             let pool = gpu.event_pool(65536, false)?;
@@ -1482,10 +1490,15 @@ impl<'g> Engine<'g> {
             unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), self.bufs["emb_stage"].ptr as *mut u8, row.len()) };
         }
         tl(self, "1e emb_row");
+        let mut ple_jobs = vec![];
         if let Some(pm) = self.w.ple_map.as_ref() {
             let (d, s) = (self.bufs["ple_stage"].ptr as *mut u8, self.bufs["ple_stage_s"].ptr as *mut u8);
-            let jobs: Vec<(u64, usize, usize)> = rows.iter().enumerate().map(|(h, &r)| (r, d as usize + h * pm.row_bytes, s as usize + h * pm.scale_bytes)).collect();
-            pm.copy_rows(&jobs);
+            ple_jobs = rows.iter().enumerate().map(|(h, &r)| (r, d as usize + h * pm.row_bytes, s as usize + h * pm.scale_bytes)).collect();
+            if self.ple_ev.is_none() || !self.replay {
+                // (eager: before the launches; the event, if any, is signalled at once)
+                pm.copy_rows_ev(&ple_jobs, self.ple_ev.as_ref().map(|p| &p.0));
+                ple_jobs.clear();
+            }
             let ids: Vec<u64> = (0..16).collect();
             self.bufs.get_mut("ple_ids").unwrap().as_slice_mut::<u64>()[..16].copy_from_slice(&ids);
         }
@@ -1511,6 +1524,11 @@ impl<'g> Engine<'g> {
             }
             tl(self, "1 before submit");
             self.gpu.submit(self.reg.as_ref().unwrap(), &self.fence)?;
+            if let (Some(pm), Some((ev, _))) = (self.w.ple_map.as_ref(), self.ple_ev.as_ref()) {
+                if !ple_jobs.is_empty() {
+                    pm.copy_rows_ev(&ple_jobs, Some(ev));
+                }
+            }
             tl(self, "2 submit");
             if self.split.is_some() {
                 self.split_cpu()?;
@@ -1524,6 +1542,9 @@ impl<'g> Engine<'g> {
             tl(self, "4 fence wait");
             self.fence.reset()?;
             self.reset_handoff_events()?;
+            if let Some((ev, _)) = self.ple_ev.as_ref() {
+                ev.host_reset()?;
+            }
             tl(self, "5 resets");
             if let Some(sp) = &self.split {
                 for e in &sp.events[..2 * sp.points.borrow().len()] {
@@ -1533,6 +1554,9 @@ impl<'g> Engine<'g> {
         } else {
             self.emit()?;
             self.list.host_sync()?;
+            if let Some((ev, _)) = self.ple_ev.as_ref() {
+                ev.host_reset()?;
+            }
         }
         if !self.prof_events.is_empty() {
             self.collect_profile()?;
@@ -1571,6 +1595,10 @@ impl<'g> Engine<'g> {
         for (l, kind) in self.m.layers.iter().enumerate() {
             let p = format!("{lm}.layers.{l}");
             if l as u32 == self.m.ple_layer {
+                if let Some((ev, _)) = self.ple_ev.as_ref() {
+                    // the rows staged by the host readers (signalled at once on the eager path)
+                    self.target().wait_events(&[ev])?;
+                }
                 self.ple(&p)?;
             }
             if l == 0 || l as u32 == self.m.ple_layer {
