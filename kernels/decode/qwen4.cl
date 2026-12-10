@@ -477,6 +477,103 @@ __kernel void attn_pv(KVCP Vc, __global const uint *sel, __global const float *p
   out[h * hd + d] = to_bf(a * rbf(sigmoid_f(bf(gate[h * hd + d]))));
 }
 
+#ifdef WQ4A
+// q.k scores over QK_S work-groups per head (Q4A builds): group s scores cells s * nt + t, step QK_S * nt (as
+// attn_decode, V rows of its share read ahead for P.V), its max stored at p_scratch[head * 4096 + 2560 + s];
+// attn_softmax then runs attn_decode's softmax loops (256 threads) from the max of the QK_S maxima.
+#define QK_S 32
+// q.k scores (Q4A builds, KV8, hd 256): work-group per (kv head, range s of QK_S) for its `group` (<= 8) q heads, a
+// sub-group per cell (lane l: the 16 dims of block l / 2 half l % 2), so a K row is read once for the q heads;
+// sub-group sum, score bf16(bf16(q.k) * scale); each q head's group max at p_scratch[head * 4096 + 2560 + s].
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void attn_qk_part(__global const ushort *q, KVCP Kc, KVCP Vc, __global const uint *sel,
+                           __global float *p_scratch, uint hd, uint nkv, uint group, float scale, __global const Ctl *ctl) {
+  const uint kvh = get_group_id(0) / QK_S, s = get_group_id(0) % QK_S;
+  const uint n = ctl->nsel;
+#define PH(h) (p_scratch + (ulong)(kvh * group + (h)) * 4096)
+  const uint l = get_sub_group_local_id(), sg = get_sub_group_id(), nsg = get_num_sub_groups();
+  const uint t = get_local_id(0), nt = get_local_size(0);
+  __local float qs[8 * 256];
+  for (uint i = t; i < group * hd; i += nt) qs[i] = bf(q[kvh * group * hd + i]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  float mx[8];
+  for (uint h = 0; h < 8; h++) mx[h] = -INFINITY;
+  uint vsum = 0;
+  const ulong rb = hd / 32 * 34;  // KV8 row: hd / 32 blocks of (fp16 scale, 32 int8)
+  for (uint c = s * nsg + sg; c < n; c += QK_S * nsg) {
+    const ulong kr = (ulong)sel[c] * nkv + kvh;
+    KVCP kb = Kc + kr * rb + (l / 2) * 34;
+    const float sc = vload_half(0, (__global const half *)kb);
+    const char16 kq = vload16(0, (__global const char *)(kb + 2 + 16 * (l % 2)));
+    vsum ^= vload4(0, (__global const uint *)(Vc + kr * rb + 16 * l)).s0;
+    const float k[16] = {sc * (float)kq.s0, sc * (float)kq.s1, sc * (float)kq.s2, sc * (float)kq.s3,
+                         sc * (float)kq.s4, sc * (float)kq.s5, sc * (float)kq.s6, sc * (float)kq.s7,
+                         sc * (float)kq.s8, sc * (float)kq.s9, sc * (float)kq.sa, sc * (float)kq.sb,
+                         sc * (float)kq.sc, sc * (float)kq.sd, sc * (float)kq.se, sc * (float)kq.sf};
+    for (uint h = 0; h < group; h++) {
+      __local const float *qh = qs + h * hd + 16 * l;
+      float a = 0.0f;
+      __attribute__((opencl_unroll_hint(16))) for (uint j = 0; j < 16; j++) a = fma(qh[j], k[j], a);
+      a = sub_group_reduce_add(a);
+      const float sv = rbf(rbf(a) * scale);
+      if (l == 0) PH(h)[c] = sv;
+      mx[h] = fmax(mx[h], sv);
+    }
+  }
+  if (vsum == 0x7fc00123u && n == 0xffffffffu) PH(0)[0] = as_float(vsum);
+  for (uint h = 0; h < group; h++) {
+    const float m = work_group_reduce_max(mx[h]);
+    if (t == 0) PH(h)[2560 + s] = m;
+  }
+}
+#undef PH
+
+__kernel void attn_softmax(__global float *p_scratch, __global const Ctl *ctl) {
+  const uint t = get_local_id(0), nt = get_local_size(0), n = ctl->nsel;
+  __global float *ph = p_scratch + (ulong)get_group_id(0) * 4096;
+  float mx = ph[2560];
+  for (uint s = 1; s < QK_S; s++) mx = fmax(mx, ph[2560 + s]);
+  float sum = 0.0f;
+  for (uint c = t; c < n; c += nt) {
+    const float e = exp(ph[c] - mx);
+    ph[c] = e;
+    sum += e;
+  }
+  sum = work_group_reduce_add(sum);
+  barrier(CLK_GLOBAL_MEM_FENCE);
+  for (uint c = t; c < n; c += nt) ph[c] = rbf(ph[c] / sum);
+}
+
+// P.V over 4 cell ranges (Q4A builds): range s of a head's selected cells (multiples of 32 long) per work-group, its
+// fp32 partial stored at p_scratch[head * 4096 + 3072 + s * hd + d] (the probabilities use < 2560 of the 4096);
+// attn_pv_fin sums the 4 partials in order and applies the gate as attn_pv does.
+inline uint pv_range(uint n, uint s, uint *c1) {
+  const uint per = ((n + 3) / 4 + 31) / 32 * 32;
+  const uint c0 = min(s * per, n);
+  *c1 = min(c0 + per, n);
+  return c0;
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void attn_pv_part(KVCP Vc, __global const uint *sel, __global float *p_scratch, uint hd, uint nkv, uint group,
+                           __global const Ctl *ctl) {
+  const uint cg = hd / 64, g = get_group_id(0);
+  const uint s = g % 4, hcg = g / 4;
+  const uint h = hcg / cg, d = (hcg % cg) * 64 + get_local_id(0);
+  uint c1;
+  const uint c0 = pv_range(ctl->nsel, s, &c1);
+  __global float *ph = p_scratch + (ulong)h * 4096;
+  ph[3072 + s * hd + d] = attn_pv_col(ph + c0, Vc, sel + c0, c1 - c0, hd, nkv, h / group, d);
+}
+
+__kernel void attn_pv_fin(__global const float *p_scratch, __global const ushort *gate, __global ushort *out, uint hd) {
+  const uint i = get_global_id(0);
+  const uint h = i / hd, d = i % hd;
+  __global const float *pp = p_scratch + (ulong)h * 4096 + 3072 + d;
+  const float a = rbf(((pp[0] + pp[hd]) + pp[2 * hd]) + pp[3 * hd]);
+  out[i] = to_bf(a * rbf(sigmoid_f(bf(gate[i]))));
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------------------
 // MoE (Qwen4MoeTextSparseMoeBlock).
 // Router: softmax over the bf16 logits in fp32, top-k (ties to the lower id), renormalised, weights to bf16.

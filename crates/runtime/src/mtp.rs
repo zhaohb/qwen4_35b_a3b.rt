@@ -227,21 +227,38 @@ impl<'g> Engine<'g> {
     /// outcomes feed the policy.
     pub fn spec_step(&mut self, cur: u32, d1: u32, k: usize, kmax: usize, tau: f32) -> Result<SpecStep> {
         let t0 = std::time::Instant::now();
+        let timing = std::env::var("Q4_SPEC_TIMES").is_ok_and(|v| v == "1");
+        let mut tl = t0;
+        let mut mark = |e: &Self, name: &'static str| {
+            if timing {
+                let now = std::time::Instant::now();
+                let mut st = e.spec_times.borrow_mut();
+                let v = st.entry(name).or_insert((0, 0.0));
+                v.0 += 1;
+                v.1 += (now - tl).as_secs_f64() * 1e3;
+                tl = now;
+            }
+        };
         self.adapt_draft_vocab();
         let (toks, lookup) = self.drafts(cur, d1, k, kmax, tau)?;
+        mark(self, "drafts");
         if toks.len() == 1 {
             let t = self.step(cur)?;
+            mark(self, "plain step");
             self.mtp_save_hidden()?;
             let d1 = self.mtp_step(t, self.pos - 1)?;
+            mark(self, "plain: mtp step");
             self.policy.record(0, t0.elapsed().as_secs_f64() * 1e3, 0);
             return Ok(SpecStep { out: vec![t], d1, drafts: 0, accepted: 0, lookup });
         }
         let o = self.verify(&toks)?;
+        mark(self, if toks.len() == 2 { "verify 2 rows" } else { "verify 3+ rows" });
         let mut r = 1;
         while r < toks.len() && o[r - 1] == toks[r] {
             r += 1;
         }
         self.keep(r, toks.len())?;
+        mark(self, "keep");
         let out = o[..r].to_vec();
         let last = out[r - 1];
         let d1 = if out.iter().any(|&t| t == tokenizer_im_end() || t == tokenizer_endoftext()) {
@@ -250,7 +267,9 @@ impl<'g> Engine<'g> {
             // every kept row writes its MTP KV; the last row's MTP output is the next draft
             let mut ids: Vec<u32> = toks[1..r].to_vec();
             ids.push(last);
-            self.mtp_catchup(&ids)?
+            let d = self.mtp_catchup(&ids)?;
+            mark(self, "mtp catchup");
+            d
         };
         if lookup || !self.policy.on {
             self.policy.probs.clear();

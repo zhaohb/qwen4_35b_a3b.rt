@@ -519,6 +519,7 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
             let pf_layers = eng.offload_layer_stats();
             let mut out = vec![cur];
             let vprof = std::env::var("Q4_MTP_PROFILE").is_ok_and(|v| v == "1");
+            let _spec_times_report = SpecTimes(&eng.spec_times as *const _);
             if vprof {
                 eng.enable_profiling_n(65536)?; // verify chunks run on the immediate list: per-kernel times
                 eng.prof.clear();
@@ -856,4 +857,15 @@ fn offload_report_layers(a: &[[u64; 4]], b: &[[u64; 4]], toks: usize) {
         top.iter().take(10).map(|(l, n)| format!("L{l} {:.2}", *n as f64 / toks.max(1) as f64)).collect::<Vec<_>>().join(", "),
         100.0 * first as f64 / all
     );
+}
+
+/// Prints the Q4_SPEC_TIMES stage times when dropped (end of an MTP decode).
+struct SpecTimes(*const std::cell::RefCell<std::collections::BTreeMap<&'static str, (u64, f64)>>);
+impl Drop for SpecTimes {
+    fn drop(&mut self) {
+        let st = unsafe { &*self.0 }.borrow();
+        for (k, (n, ms)) in st.iter() {
+            eprintln!("spec stage {k:<16} {n:>5} x {:>7.2} ms = {:>8.1} ms", ms / *n as f64, ms);
+        }
+    }
 }

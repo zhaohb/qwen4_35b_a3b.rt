@@ -156,6 +156,8 @@ pub struct Engine<'g> {
     probe: Option<(ze::EventPool<'g>, Vec<ze::Event<'g>>)>,
     probe_log: std::cell::RefCell<Vec<(&'static str, String)>>,
     pub prof: std::collections::BTreeMap<&'static str, (u64, f64)>,
+    /// Q4_SPEC_TIMES=1: wall ms and count per speculative-step stage (drafts, verify, keep, catchup, plain).
+    pub spec_times: std::cell::RefCell<std::collections::BTreeMap<&'static str, (u64, f64)>>,
     /// The same per (kernel, first two u32 arguments) (--profile; shown with Q4_PROF_SHAPES=1).
     pub prof_shape: std::collections::BTreeMap<(&'static str, u32, u32), (u64, f64)>,
     prof_shapes: std::cell::RefCell<Vec<(u32, u32)>>,
@@ -253,7 +255,9 @@ impl<'g> Engine<'g> {
             kern.insert(n, K { k: module.kernel(n)? });
         }
         if q4a {
-            kern.insert("ple_gather_i8", K { k: module.kernel("ple_gather_i8")? });
+            for n in ["ple_gather_i8", "attn_qk_part", "attn_softmax", "attn_pv_part", "attn_pv_fin"] {
+                kern.insert(n, K { k: module.kernel(n)? });
+            }
         }
         let module_bf = if q4a {
             let mb = gpu.module(kernels::QWEN4_DECODE_KV8, "qwen4_decode_kv8_bf")?;
@@ -471,7 +475,7 @@ impl<'g> Engine<'g> {
             gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, _module_bf: module_bf, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
             inv_freq, pos: 0, history: vec![], policy: policy::DraftPolicy::new(), draft_dv: std::cell::Cell::new(std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)), draft_dv_last: std::cell::Cell::new(32768), ngram_mult, ngram_off, ngram_vocab, max_ctx,
-            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
+            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), spec_times: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
             moe_v1: std::env::var("Q4_MOE_V1").is_ok(),
             replay: std::env::var("Q4_EAGER").is_err(),
             head_i8: None,
@@ -1258,6 +1262,20 @@ impl<'g> Engine<'g> {
             256,
         )
     }
+    /// Attention of one decode row over `sel`: attn_decode + attn_pv, or in Q4A builds the scores over 16 work-groups
+    /// per kv head (attn_qk_part, hd 256 + attn_softmax) and P.V over 4 cell ranges (attn_pv_part + attn_pv_fin).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_row(&self, q: Arg, kc: Arg, vc: Arg, sel: Arg, gate: Arg, out: Arg, hd: u32, nkv: u32, nh: u32, scale: f32, ctl: Arg) -> Result<()> {
+        if self.w.q4a.is_empty() || hd != 256 || nh / nkv > 8 {
+            self.launch("attn_decode", &[q, kc, vc, sel, self.p("pscr"), gate, out, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
+            return self.launch("attn_pv", &[vc, sel, self.p("pscr"), gate, out, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl], nh * hd / 64, 64);
+        }
+        self.launch("attn_qk_part", &[q, kc, vc, sel, self.p("pscr"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nkv * 32, 256)?;
+        self.launch("attn_softmax", &[self.p("pscr"), ctl], nh, 256)?;
+        self.launch("attn_pv_part", &[vc, sel, self.p("pscr"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl], nh * hd / 64 * 4, 64)?;
+        self.launch("attn_pv_fin", &[self.p("pscr"), gate, out, Arg::U32(hd)], nh * hd / 256, 256)
+    }
+
     /// Kernel `k`, or its BF16 build when `w` is a BF16 matrix of a Q4A checkpoint (the MTP mixer's up matrix:
     /// int8 in the OpenVINO export, dequantized at load).
     pub(crate) fn bfk(&self, k: &'static str, w: &str) -> &'static str {
@@ -1642,8 +1660,7 @@ impl<'g> Engine<'g> {
             None => (Arg::Ptr(self.sp(self.kcache[l].as_ref().unwrap())), Arg::Ptr(self.sp(self.vcache[l].as_ref().unwrap())), self.p("sel")),
         };
         let scale = 1.0f32 / (hd as f32).sqrt();
-        self.launch("attn_decode", &[self.p("qout"), kc, vc, sel, self.p("pscr"), self.p("gate"), self.p("attn"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), self.p("ctl")], nh, 256)?;
-        self.launch("attn_pv", &[vc, sel, self.p("pscr"), self.p("gate"), self.p("attn"), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), self.p("ctl")], nh * hd / 64, 64)?;
+        self.attn_row(self.p("qout"), kc, vc, sel, self.p("gate"), self.p("attn"), hd, nkv, nh, scale, self.p("ctl"))?;
         let ofrac = self.split.as_ref().map_or(0.0, |s| s.out_frac);
         self.gemv_sk_split(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, self.out_sk, ofrac)?;
         Ok(())

@@ -176,7 +176,9 @@ impl<'g> Engine<'g> {
             for n in ["gemm_q4a_dpas", "gemm_q4a_dpas_sk"] {
                 kern.insert(n, module_gemm.kernel(n)?);
             }
-            kern.insert("ple_gather_m_i8", module.kernel("ple_gather_m_i8")?);
+            for n in ["ple_gather_m_i8", "attn_qk_part_m", "attn_softmax_m", "attn_pv_part_m", "attn_pv_fin_m"] {
+                kern.insert(n, module.kernel(n)?);
+            }
         }
         let module_bf = if q4a {
             let mb = gpu.module(kernels::QWEN4_PREFILL_KV8, "qwen4_prefill_kv8_bf")?;
@@ -561,6 +563,42 @@ impl<'g> Engine<'g> {
             m4(m, "gemm_bf16_sk_m"),
             &[w, self.pr16(x, 0), self.pr("part", 0, 0, 4), Arg::U32(n), Arg::U32(k), Arg::U32(s), Arg::U32(n), Arg::U32(m as u32), Arg::U32(ldx as u32), Arg::U32(PS as u32)],
             (n * s).div_ceil(16),
+            256,
+        )
+    }
+
+    /// Attention of rows t0 .. t0 + mm over `sel` (`sel` and `ctlr` already at row t0): attn_decode_m + attn_pv_m,
+    /// or in Q4A builds the split kernels of Engine::attn_row (same arithmetic per row).
+    #[allow(clippy::too_many_arguments)]
+    fn attn_rows(&self, kc: Arg, vc: Arg, sel: Arg, t0: usize, ctlr: Arg, hd: u32, nkv: u32, nh: u32, scale: f32, mm: u32) -> Result<()> {
+        if self.w.q4a.is_empty() || hd != 256 || nh / nkv > 8 {
+            self.plaunch(
+                "attn_decode_m",
+                &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
+                  self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctlr, Arg::U32(nh)],
+                nh * mm,
+                256,
+            )?;
+            return self.plaunch(
+                "attn_pv_m",
+                &[vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)),
+                  Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctlr, Arg::U32(nh)],
+                nh * mm * hd / 64,
+                64,
+            );
+        }
+        self.plaunch(
+            "attn_qk_part_m",
+            &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctlr, Arg::U32(nh)],
+            nkv * mm * 32,
+            256,
+        )?;
+        self.plaunch("attn_softmax_m", &[self.pr("pscr", t0, 0, 4), ctlr, Arg::U32(nh)], nh * mm, 256)?;
+        self.plaunch("attn_pv_part_m", &[vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctlr, Arg::U32(nh)], nh * mm * hd / 64 * 4, 64)?;
+        self.plaunch(
+            "attn_pv_fin_m",
+            &[self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nh)],
+            nh * mm * hd / 256,
             256,
         )
     }
@@ -1797,8 +1835,7 @@ impl<'g> Engine<'g> {
                 let ctl = self.pr("ctl", t, 0, 4);
                 let sel2 = Arg::Ptr(unsafe { (kv.sel2.ptr as *const u8).add(t * ss) } as *const std::ffi::c_void);
                 let (qo, ga, at) = (self.pr16("qout", t), self.pr16("gate", t), self.pr16("attn", t));
-                self.launch("attn_decode", &[qo, sk, sv, sel2, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
-                self.launch("attn_pv", &[sv, sel2, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl], nh * hd / 64, 64)?;
+                self.attn_row(qo, sk, sv, sel2, ga, at, hd, nkv, nh, scale, ctl)?;
             }
             return self.gemm_sk_vs(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m, self.split.as_ref().map_or(0.0, |s| s.out_frac)).map(|_| ());
         }
@@ -1822,8 +1859,7 @@ impl<'g> Engine<'g> {
                 )?;
                 self.launch("idx_score", &[self.p("iq"), ikc, self.p("score"), Arg::U32(inh), Arg::U32(c.indexer_compress_ratio), ctl], nb_max.max(1), 256)?;
                 self.launch(idx_select_name(), &[self.p("score"), sel, Arg::U32(c.indexer_compress_ratio), Arg::U32(c.indexer_budget), self.p("score_scr"), ctl], 1, 256)?;
-                self.launch("attn_decode", &[qo, kc, vc, sel, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
-                self.launch("attn_pv", &[vc, sel, self.p("pscr"), ga, at, Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctl], nh * hd / 64, 64)?;
+                self.attn_row(qo, kc, vc, sel, ga, at, hd, nkv, nh, scale, ctl)?;
             }
             return self.gemm_sk_vs(self.w.ptr(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m, self.split.as_ref().map_or(0.0, |s| s.out_frac)).map(|_| ());
         }
@@ -1909,7 +1945,7 @@ impl<'g> Engine<'g> {
                 let mm = (t1 - t0) as u32;
                 let ctlr = self.pr("ctl", t0, 0, 4);
                 // attn_prefill_dpas is built for head_dim 256 (registers-only accumulators)
-                if self.dpas() && nh / nkv == 8 && hd == 256 {
+                if self.dpas() && nh / nkv == 8 && hd == 256 && self.w.q4a.is_empty() {
                     self.plaunch(
                         "attn_prefill_dpas",
                         &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
@@ -1918,20 +1954,7 @@ impl<'g> Engine<'g> {
                         16,
                     )
                 } else {
-                    self.plaunch(
-                        "attn_decode_m",
-                        &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
-                          self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctlr, Arg::U32(nh)],
-                        nh * mm,
-                        256,
-                    )?;
-                    self.plaunch(
-                        "attn_pv_m",
-                        &[vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", t0), Arg::U32(self.ld("attn", 2)),
-                          Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), ctlr, Arg::U32(nh)],
-                        nh * mm * hd / 64,
-                        64,
-                    )
+                    self.attn_rows(kc, vc, sel, t0, ctlr, hd, nkv, nh, scale, mm)
                 }
             };
             match self.kv.as_ref() {
@@ -1977,23 +2000,14 @@ impl<'g> Engine<'g> {
             if bat {
                 continue;
             }
-            self.launch("attn_decode", &[self.p("qout"), kc, vc, self.p("sel"), self.p("pscr"), self.p("gate"), self.pr16("attn", t), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
+            if self.w.q4a.is_empty() {
+                self.launch("attn_decode", &[self.p("qout"), kc, vc, self.p("sel"), self.p("pscr"), self.p("gate"), self.pr16("attn", t), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), ctl], nh, 256)?;
+            } else {
+                self.attn_row(self.p("qout"), kc, vc, self.p("sel"), self.p("gate"), self.pr16("attn", t), hd, nkv, nh, scale, ctl)?;
+            }
         }
         if bat {
-            self.plaunch(
-                "attn_decode_m",
-                &[self.pr16("qout", 0), Arg::U32(self.ld("qout", 2)), kc, vc, self.pr("sel", 0, 0, 4), Arg::U32(self.ld("sel", 4)), self.pr("pscr", 0, 0, 4), self.pr16("gate", 0), Arg::U32(self.ld("gate", 2)),
-                  self.pr16("attn", 0), Arg::U32(self.ld("attn", 2)), Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), Arg::F32(scale), self.pr("ctl", 0, 0, 4), Arg::U32(nh)],
-                nh * m as u32,
-                256,
-            )?;
-            self.plaunch(
-                "attn_pv_m",
-                &[vc, self.pr("sel", 0, 0, 4), Arg::U32(self.ld("sel", 4)), self.pr("pscr", 0, 0, 4), self.pr16("gate", 0), Arg::U32(self.ld("gate", 2)), self.pr16("attn", 0), Arg::U32(self.ld("attn", 2)),
-                  Arg::U32(hd), Arg::U32(nkv), Arg::U32(nh / nkv), self.pr("ctl", 0, 0, 4), Arg::U32(nh)],
-                nh * m as u32 * hd / 64,
-                64,
-            )?;
+            self.attn_rows(kc, vc, self.pr("sel", 0, 0, 4), 0, self.pr("ctl", 0, 0, 4), hd, nkv, nh, scale, m as u32)?;
         }
         self.gemm_sk(self.wp(&format!("{a}.o_proj.weight"))?, "attn", h, nh * hd, OUT_SK, m)
     }
