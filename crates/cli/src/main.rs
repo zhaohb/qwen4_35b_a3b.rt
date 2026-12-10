@@ -1,5 +1,6 @@
 mod probe;
 mod probe2;
+mod ov;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -92,6 +93,13 @@ enum Cmd {
         /// Model directory (config.json + safetensors shards).
         model: std::path::PathBuf,
     },
+    /// OpenVINO IR checkpoint map: every tensor the engine reads, its IR source and storage form; with
+    /// --reference <safetensors dir>, small tensors are checked for equal BF16 values and quantized ones for error.
+    OvInspect {
+        model: std::path::PathBuf,
+        #[arg(long)]
+        reference: Option<std::path::PathBuf>,
+    },
     /// Tokenizer parity helper: encodes a JSON list of strings, prints a JSON list of id lists and the
     /// streamed detokenization of each (tools/oracle/tok_parity.py compares them with Qwen4Tokenizer).
     TokEncode {
@@ -165,6 +173,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Inspect { model } => inspect(&model),
+        Cmd::OvInspect { model, reference } => ov::inspect(&model, reference.as_deref()),
         Cmd::TokEncode { model, corpus, allow_special } => tok_encode(&model, &corpus, allow_special),
         Cmd::ChatEncode { model, cases } => chat_encode(&model, &cases),
         Cmd::ParseResponse { model, cases } => parse_response(&model, &cases),

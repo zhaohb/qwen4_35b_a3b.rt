@@ -16,6 +16,8 @@ pub struct TextConfig {
     pub num_attention_heads: u32,
     pub num_key_value_heads: u32,
     pub head_dim: u32,
+    /// Also accepted inside `rope_parameters` (the OpenVINO export's config.json).
+    #[serde(default)]
     pub partial_rotary_factor: f64,
     pub output_gate_type: String,
     // gated delta net
@@ -57,6 +59,8 @@ pub struct RopeParameters {
     pub rope_theta: f64,
     pub mrope_section: Vec<u32>,
     pub mrope_interleaved: bool,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -91,7 +95,10 @@ impl ModelDesc {
         if c.model_type != "qwen4_moe" && c.model_type != "qwen4_exp" {
             bail!("model_type {} is not qwen4_moe / qwen4_exp", c.model_type);
         }
-        let t = c.text_config;
+        let mut t = c.text_config;
+        if t.partial_rotary_factor == 0.0 {
+            t.partial_rotary_factor = t.rope_parameters.partial_rotary_factor.context("partial_rotary_factor missing (text_config and rope_parameters)")?;
+        }
         if t.layer_types.len() != t.num_hidden_layers as usize {
             bail!("layer_types has {} entries for {} layers", t.layer_types.len(), t.num_hidden_layers);
         }

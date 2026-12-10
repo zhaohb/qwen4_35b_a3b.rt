@@ -14,6 +14,7 @@ ze.workspace = true
 kernels.workspace = true
 model.workspace = true
 loader.workspace = true
+ovir.workspace = true
 tokenizer.workspace = true
 runtime.workspace = true
 server.workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ze-sys", "crates/ze", "crates/kernels", "crates/model", "crates/loader", "crates/tokenizer", "crates/runtime", "crates/vision", "crates/server", "crates/cli"]
+members = ["crates/ze-sys", "crates/ze", "crates/kernels", "crates/model", "crates/loader", "crates/ovir", "crates/tokenizer", "crates/runtime", "crates/vision", "crates/server", "crates/cli"]
 
 [workspace.package]
 edition = "2024"
@@ -13,6 +13,7 @@ ze = { path = "crates/ze" }
 kernels = { path = "crates/kernels" }
 model = { path = "crates/model" }
 loader = { path = "crates/loader" }
+ovir = { path = "crates/ovir" }
 tokenizer = { path = "crates/tokenizer" }
 runtime = { path = "crates/runtime" }
 server = { path = "crates/server" }

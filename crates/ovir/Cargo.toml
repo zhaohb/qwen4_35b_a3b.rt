@@ -1,0 +1,12 @@
+[package]
+name = "ovir"
+description = "OpenVINO IR (Qwen4-35B-A3B-int4-ov) checkpoint access: IR parsing and the mapping to the engine's tensors"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+model.workspace = true
+loader.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
