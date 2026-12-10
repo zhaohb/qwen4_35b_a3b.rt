@@ -2318,6 +2318,1208 @@ __kernel void mtp_combine_m(__global const ushort *E, uint lde, __global const u
     A = fma(bf(wv.s6), bf(xv.s6), A); A = fma(bf(wv.s7), bf(xv.s7), A);                                        \
   }
 
+#ifdef WQ4A
+// Verify GEMMs over Q4A rows for exactly M rows (generated: named accumulators): gemm_q4a_m{M} as gemm_bf16_m4,
+// gemm_q4a_sk_m{M} as gemm_bf16_sk_m4 (NR = N); the products and sums of q4a_dot_m.
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_m2(__global const uchar *W, __global const ushort *X, __global ushort *Y, uint N, uint K, uint ldx,
+                    uint ldy) {
+  const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (n >= N) return;
+  const uint k0 = 0, k1 = K;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) Y[(ulong)0 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) Y[(ulong)1 * ldy + n] = to_bf(r); }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_sk_m2(__global const uchar *W, __global const ushort *X, __global float *part, uint N, uint K, uint S,
+                    uint ldx, uint ldp) {
+  const uint sg = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (sg >= N * S) return;
+  const uint n = sg % N, s = sg / N;
+  const uint kl = K / S, k0 = s * kl, k1 = k0 + kl;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) part[(ulong)0 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) part[(ulong)1 * ldp + (ulong)s * N + n] = r; }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_m3(__global const uchar *W, __global const ushort *X, __global ushort *Y, uint N, uint K, uint ldx,
+                    uint ldy) {
+  const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (n >= N) return;
+  const uint k0 = 0, k1 = K;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 512 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 640 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 768 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 896 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a2); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) Y[(ulong)0 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) Y[(ulong)1 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a2);
+    if (l0) Y[(ulong)2 * ldy + n] = to_bf(r); }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_sk_m3(__global const uchar *W, __global const ushort *X, __global float *part, uint N, uint K, uint S,
+                    uint ldx, uint ldp) {
+  const uint sg = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (sg >= N * S) return;
+  const uint n = sg % N, s = sg / N;
+  const uint kl = K / S, k0 = s * kl, k1 = k0 + kl;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 512 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 640 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 768 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a2); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 896 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a2); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) part[(ulong)0 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) part[(ulong)1 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a2);
+    if (l0) part[(ulong)2 * ldp + (ulong)s * N + n] = r; }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_m4(__global const uchar *W, __global const ushort *X, __global ushort *Y, uint N, uint K, uint ldx,
+                    uint ldy) {
+  const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (n >= N) return;
+  const uint k0 = 0, k1 = K;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f; float a3 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 256 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 384 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 512 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 512 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 640 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 640 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 768 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 768 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 896 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 896 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a3); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 256 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 384 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) Y[(ulong)0 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) Y[(ulong)1 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a2);
+    if (l0) Y[(ulong)2 * ldy + n] = to_bf(r); }
+  { const float r = sub_group_reduce_add(a3);
+    if (l0) Y[(ulong)3 * ldy + n] = to_bf(r); }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_q4a_sk_m4(__global const uchar *W, __global const ushort *X, __global float *part, uint N, uint K, uint S,
+                    uint ldx, uint ldp) {
+  const uint sg = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
+  if (sg >= N * S) return;
+  const uint n = sg % N, s = sg / N;
+  const uint kl = K / S, k0 = s * kl, k1 = k0 + kl;
+  const uint lane = get_sub_group_local_id();
+  __global const uchar *row = q4a_row(W, n, K);
+  __global const uint *q = (__global const uint *)row;
+  __global const half *sp = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float a0 = 0.0f; float a1 = 0.0f; float a2 = 0.0f; float a3 = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+    Q4A_SZ8(sp, zb, k / 128, sv, zf)
+    {
+      float4 lo, hi;
+      q4z_x8(w.s0, zf[0], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s0, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s1, zf[1], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s1, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s2, zf[2], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 256 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s2, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s3, zf[3], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 384 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s3, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s4, zf[4], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 512 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 512 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 512 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 512 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s4, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s5, zf[5], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 640 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 640 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 640 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 640 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s5, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s6, zf[6], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 768 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 768 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 768 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 768 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s6, a3); }
+    }
+    {
+      float4 lo, hi;
+      q4z_x8(w.s7, zf[7], &lo, &hi);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 896 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 896 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 896 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 896 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sv.s7, a3); }
+    }
+  }
+  for (; k + 512 <= k1; k += 512) {
+    const uint4 w = intel_sub_group_block_read4(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 2;
+      float4 lo, hi;
+      q4z_x8(w.s2, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 256 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 256 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 256 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 256 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 3;
+      float4 lo, hi;
+      q4z_x8(w.s3, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 384 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 384 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 384 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 384 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  for (; k + 256 <= k1; k += 256) {
+    const uint2 w = intel_sub_group_block_read2(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w.s0, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+    {
+      const uint g = k / 128 + 1;
+      float4 lo, hi;
+      q4z_x8(w.s1, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 128 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 128 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 128 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 128 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  for (; k + 128 <= k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    {
+      const uint g = k / 128 + 0;
+      float4 lo, hi;
+      q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+      const float sc = vload_half(g, sp);
+      { __global const ushort *xk = X + (ulong)0 * ldx + k + 0 + 8 * lane;
+        a0 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a0); }
+      { __global const ushort *xk = X + (ulong)1 * ldx + k + 0 + 8 * lane;
+        a1 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a1); }
+      { __global const ushort *xk = X + (ulong)2 * ldx + k + 0 + 8 * lane;
+        a2 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a2); }
+      { __global const ushort *xk = X + (ulong)3 * ldx + k + 0 + 8 * lane;
+        a3 = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), sc, a3); }
+    }
+  }
+  const bool l0 = get_sub_group_local_id() == 0;
+  { const float r = sub_group_reduce_add(a0);
+    if (l0) part[(ulong)0 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a1);
+    if (l0) part[(ulong)1 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a2);
+    if (l0) part[(ulong)2 * ldp + (ulong)s * N + n] = r; }
+  { const float r = sub_group_reduce_add(a3);
+    if (l0) part[(ulong)3 * ldp + (ulong)s * N + n] = r; }
+}
+
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gemm_bf16_m4(__global const ushort *W, __global const ushort *X, __global ushort *Y, uint N, uint K,
                            uint M, uint ldx, uint ldy) {

@@ -80,6 +80,22 @@ pub struct Snaps<'g> {
     amax: Buf<'g>,
 }
 
+/// The generated Q4A verify GEMM `base`{m} for m = 2, 3, 4 rows (Q4_GEMM_GEN=0: the m4 / m8 kernels).
+fn q4a_gen(base: &str, m: usize) -> Option<&'static str> {
+    if std::env::var("Q4_GEMM_GEN").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    Some(match (base, m) {
+        ("gemm_q4a_m", 2) => "gemm_q4a_m2",
+        ("gemm_q4a_m", 3) => "gemm_q4a_m3",
+        ("gemm_q4a_m", 4) => "gemm_q4a_m4",
+        ("gemm_q4a_sk_m", 2) => "gemm_q4a_sk_m2",
+        ("gemm_q4a_sk_m", 3) => "gemm_q4a_sk_m3",
+        ("gemm_q4a_sk_m", 4) => "gemm_q4a_sk_m4",
+        _ => return None,
+    })
+}
+
 /// The scalar-accumulator variant of an M-row GEMM for <= 4 rows (verify chunks; Q4_GEMM_M4=0 off).
 fn m4(m: usize, name: &'static str) -> &'static str {
     if m > 8 || std::env::var("Q4_GEMM_M4").is_ok_and(|v| v == "0") {
@@ -176,7 +192,8 @@ impl<'g> Engine<'g> {
             for n in ["gemm_q4a_dpas", "gemm_q4a_dpas_sk"] {
                 kern.insert(n, module_gemm.kernel(n)?);
             }
-            for n in ["ple_gather_m_i8", "attn_qk_part_m", "attn_softmax_m", "attn_pv_part_m", "attn_pv_fin_m"] {
+            for n in ["ple_gather_m_i8", "attn_qk_part_m", "attn_softmax_m", "attn_pv_part_m", "attn_pv_fin_m", "gemm_q4a_m2", "gemm_q4a_m3", "gemm_q4a_m4", "gemm_q4a_sk_m2",
+                      "gemm_q4a_sk_m3", "gemm_q4a_sk_m4"] {
                 kern.insert(n, module.kernel(n)?);
             }
         }
@@ -422,6 +439,11 @@ impl<'g> Engine<'g> {
             // decode) over slices of up to 8 rows; the BF16 GEMMs below must never see Q4A weights
             for r0 in (0..m).step_by(8) {
                 let mm = (m - r0).min(8);
+                if let Some(name) = q4a_gen("gemm_q4a_m", mm) {
+                    // the generated kernel for exactly mm rows (same sums)
+                    self.plaunch(name, &[w, self.pr16(x, r0), self.pr16(y, r0), Arg::U32(n), Arg::U32(k), Arg::U32(ldx as u32), Arg::U32(ldy as u32)], n.div_ceil(16), 256)?;
+                    continue;
+                }
                 self.plaunch(m4(mm, "gemm_bf16_m"), &[w, self.pr16(x, r0), self.pr16(y, r0), Arg::U32(n), Arg::U32(k), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(ldy as u32)], n.div_ceil(16), 256)?;
             }
             return Ok(());
@@ -518,6 +540,10 @@ impl<'g> Engine<'g> {
         if !self.w.q4a.is_empty() && (m <= 8 || !self.dpas()) {
             for r0 in (0..m).step_by(8) {
                 let mm = (m - r0).min(8);
+                if let Some(name) = q4a_gen("gemm_q4a_sk_m", mm) {
+                    self.plaunch(name, &[w, self.pr16(x, r0), self.pr("part", r0, 0, 4), Arg::U32(n), Arg::U32(k), Arg::U32(s), Arg::U32(ldx as u32), Arg::U32(PS as u32)], (n * s).div_ceil(16), 256)?;
+                    continue;
+                }
                 self.plaunch(
                     m4(mm, "gemm_bf16_sk_m"),
                     &[w, self.pr16(x, r0), self.pr("part", r0, 0, 4), Arg::U32(n), Arg::U32(k), Arg::U32(s), Arg::U32(n), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(PS as u32)],
