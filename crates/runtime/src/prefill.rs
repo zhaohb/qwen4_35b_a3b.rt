@@ -415,11 +415,12 @@ impl<'g> Engine<'g> {
     /// gemm with explicit row strides (elements), e.g. a [M][hc][H] buffer as M*hc rows of H.
     #[allow(clippy::too_many_arguments)]
     fn gemm_ld(&self, w: Arg, x: &str, ldx: usize, y: &str, ldy: usize, n: u32, k: u32, m: usize) -> Result<()> {
-        if !self.w.q4a.is_empty() && m > 8 && !self.dpas() {
-            // Q4A weights without DPAS (scalar rows, as decode): the 8-row kernel over 8-row slices
+        if !self.w.q4a.is_empty() && (m <= 8 || !self.dpas()) {
+            // Q4A weights, small chunks (verify, prefix-checkpoint splits) or no DPAS: the scalar M-row kernels (as
+            // decode) over slices of up to 8 rows; the BF16 GEMMs below must never see Q4A weights
             for r0 in (0..m).step_by(8) {
                 let mm = (m - r0).min(8);
-                self.plaunch("gemm_bf16_m8", &[w, self.pr16(x, r0), self.pr16(y, r0), Arg::U32(n), Arg::U32(k), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(ldy as u32)], n.div_ceil(16), 256)?;
+                self.plaunch(m4(mm, "gemm_bf16_m"), &[w, self.pr16(x, r0), self.pr16(y, r0), Arg::U32(n), Arg::U32(k), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(ldy as u32)], n.div_ceil(16), 256)?;
             }
             return Ok(());
         }
@@ -512,11 +513,11 @@ impl<'g> Engine<'g> {
     /// Split-K partials of the chunk's rows into part[m] (stride n, s slices).
     fn gemm_sk(&self, w: Arg, x: &str, n: u32, k: u32, s: u32, m: usize) -> Result<()> {
         let ldx = self.prefill.as_ref().unwrap().bufs[x].1 / 2;
-        if !self.w.q4a.is_empty() && m > 8 && !self.dpas() {
+        if !self.w.q4a.is_empty() && (m <= 8 || !self.dpas()) {
             for r0 in (0..m).step_by(8) {
                 let mm = (m - r0).min(8);
                 self.plaunch(
-                    "gemm_bf16_sk_m8",
+                    m4(mm, "gemm_bf16_sk_m"),
                     &[w, self.pr16(x, r0), self.pr("part", r0, 0, 4), Arg::U32(n), Arg::U32(k), Arg::U32(s), Arg::U32(n), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(PS as u32)],
                     (n * s).div_ceil(16),
                     256,
