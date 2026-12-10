@@ -560,6 +560,38 @@ __kernel void moe_act_f32(__global const float *gu, __global ushort *hs, uint I,
 // the loops, the FMA order and the reductions are the same. Built only in the offload modules (-DETAB, GQ 128 or 32).
 inline __global const uchar *erec(__global const uint *W, uint e) { return (__global const uchar *)(((__global const ulong *)W)[e]); }
 
+#ifdef ZP
+// Asymmetric records (OpenVINO, GQ 128): after the down scales, 4-bit zero points of gate||up [2I][K/GQ] then of
+// down [H][I/GQ], low nibble first; w = s (q - z). (q - z) is exact in fp16 as (1024 + q) - (1024 + z).
+#define ZP_GU(I, K, H) ((ulong)(I) * (K) + 4ul * (I) * (K) / GQ + (ulong)(H) * (I) / 2 + 2ul * (H) * (I) / GQ)
+inline float zpn(__global const uchar *zb, ulong i) { return (float)((zb[i >> 1] >> ((i & 1) << 2)) & 15); }
+inline void i4x8z(uint w, float z, float4 *lo, float4 *hi) {
+  const half m1 = (half)(1024.0f + z);
+  const half2 m = (half2)(m1, m1);
+  const half2 a = as_half2((w & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 b = as_half2(((w >> 4) & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 c = as_half2(((w >> 8) & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 d = as_half2(((w >> 12) & 0x000F000Fu) | 0x64006400u) - m;
+  *lo = (float4)(a.x, b.x, c.x, d.x);
+  *hi = (float4)(a.y, b.y, c.y, d.y);
+}
+inline float i4dot8z(uint w, float z, __global const ushort *xk) {
+  float4 lo, hi;
+  i4x8z(w, z, &lo, &hi);
+  return dot(lo, bf4(xk)) + dot(hi, bf4(xk + 4));
+}
+// the word's dequantization for zero-point index ZI (zb: the record's zero points of that matrix)
+#define I4X8(W, ZI, LO, HI) i4x8z(W, zpn(zb, ZI), LO, HI)
+#define I4X8U(W, ZI, LO, HI) i4x8z(W, zpn(zbu, ZI), LO, HI)
+#define I4DOT(W, ZI, XK) i4dot8z(W, zpn(zb, ZI), XK)
+#define I4DOTU(W, ZI, XK) i4dot8z(W, zpn(zbu, ZI), XK)
+#else
+#define I4X8(W, ZI, LO, HI) i4x8(W, LO, HI)
+#define I4X8U(W, ZI, LO, HI) i4x8(W, LO, HI)
+#define I4DOT(W, ZI, XK) i4dot8(W, XK)
+#define I4DOTU(W, ZI, XK) i4dot8(W, XK)
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_gate_up_act_i4_t(__global const uint *W, __global const half *S, __global const uint *ids,
                                    __global const ushort *x, __global ushort *hh, uint I, uint K, uint k, uint IR) {
@@ -571,6 +603,11 @@ __kernel void moe_gate_up_act_i4_t(__global const uint *W, __global const half *
   __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
   __global const half *s0 = (__global const half *)(rec + (ulong)I * K);
   __global const half *sg_ = s0 + (ulong)r * (K / GQ), *su_ = s0 + (ulong)(I + r) * (K / GQ);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, K, K), *zbu = zb;
+  const ulong zg0 = (ulong)r * (K / GQ), zu0 = (ulong)(I + r) * (K / GQ);
+#endif
   float ag = 0.0f, au = 0.0f;
   for (uint u = 0; u < kw; u += 128) {
     const uint8 wg = intel_sub_group_block_read8(rg + u);
@@ -579,8 +616,8 @@ __kernel void moe_gate_up_act_i4_t(__global const uint *W, __global const half *
   {                                                                       \
     __global const ushort *xk = x + 8 * (u + 16 * (J) + lane);            \
     const uint gi = (u + 16 * (J) + lane) * 8 / GQ;                                   \
-    ag = fma(i4dot8(G, xk), vload_half(gi, sg_), ag);                     \
-    au = fma(i4dot8(U, xk), vload_half(gi, su_), au);                     \
+    ag = fma(I4DOT(G, zg0 + gi, xk), vload_half(gi, sg_), ag);                     \
+    au = fma(I4DOTU(U, zu0 + gi, xk), vload_half(gi, su_), au);                     \
   }
     STEP(0, wg.s0, wu.s0) STEP(1, wg.s1, wu.s1) STEP(2, wg.s2, wu.s2) STEP(3, wg.s3, wu.s3)
     STEP(4, wg.s4, wu.s4) STEP(5, wg.s5, wu.s5) STEP(6, wg.s6, wu.s6) STEP(7, wg.s7, wu.s7)
@@ -611,6 +648,10 @@ __kernel void moe_down_h_i4_t(__global const uint *W, __global const half *S, __
   const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
   __global const uint *d0 = (__global const uint *)(rec + dn_off);
   __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, H, H) + (ulong)I * H / GQ;
+#endif
   for (uint rr = 0; rr < rps; rr++) {
     const ulong row = r0 + rr;
     const uint4 w = intel_sub_group_block_read4(d0 + row * (I / 8));
@@ -619,7 +660,7 @@ __kernel void moe_down_h_i4_t(__global const uint *W, __global const half *S, __
 #define STEP(J, WJ)                                                        \
   {                                                                        \
     float4 lo, hi;                                                         \
-    i4x8(WJ, &lo, &hi);                                                    \
+    I4X8(WJ, row * (I / GQ) + (16 * (J) + lane) * 8 / GQ, &lo, &hi);                                                    \
     acc = fma(dot(lo, hv[2 * (J)]) + dot(hi, hv[2 * (J) + 1]), vload_half((16 * (J) + lane) * 8 / GQ, srow), acc); \
   }
     STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3)
@@ -647,6 +688,11 @@ __kernel void moe_gate_up_g4_i4_t(__global const uint *W, __global const half *S
   __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
   __global const half *s0_ = (__global const half *)(rec + (ulong)I * K);
   __global const half *sg_ = s0_ + (ulong)r * (K / GQ), *su_ = s0_ + (ulong)(I + r) * (K / GQ);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, K, K), *zbu = zb;
+  const ulong zg0 = (ulong)r * (K / GQ), zu0 = (ulong)(I + r) * (K / GQ);
+#endif
   __global const ushort *x0 = x + (ulong)(elist[c0 + min(np - 1, 0u)] / k) * ldx;
   __global const ushort *x1 = x + (ulong)(elist[c0 + min(np - 1, 1u)] / k) * ldx;
   __global const ushort *x2 = x + (ulong)(elist[c0 + min(np - 1, 2u)] / k) * ldx;
@@ -660,8 +706,8 @@ __kernel void moe_gate_up_g4_i4_t(__global const uint *W, __global const half *S
     const uint gi = (u + 16 * (J) + lane) * 8 / GQ; \
     const float sgv = vload_half(gi, sg_), suv = vload_half(gi, su_); \
     float4 glo, ghi, ulo, uhi; \
-    i4x8(G, &glo, &ghi); \
-    i4x8(U, &ulo, &uhi); \
+    I4X8(G, zg0 + gi, &glo, &ghi); \
+    I4X8U(U, zu0 + gi, &ulo, &uhi); \
     if (np > 0) { __global const ushort *xk = x0 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g0 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g0); v0 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v0); } \
     if (np > 1) { __global const ushort *xk = x1 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g1 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g1); v1 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v1); } \
     if (np > 2) { __global const ushort *xk = x2 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g2 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g2); v2 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v2); } \
@@ -698,6 +744,10 @@ __kernel void moe_down_g4_i4_t(__global const uint *W, __global const half *S, _
   const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
   __global const uint *d0 = (__global const uint *)(rec + dn_off);
   __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, H, H) + (ulong)I * H / GQ;
+#endif
   const uint p0 = elist[c0 + min(np - 1, 0u)];
   const uint p1 = elist[c0 + min(np - 1, 1u)];
   const uint p2 = elist[c0 + min(np - 1, 2u)];
@@ -710,7 +760,7 @@ __kernel void moe_down_g4_i4_t(__global const uint *W, __global const half *S, _
 #define STEP(J, WJ) \
   { \
     float4 lo, hi; \
-    i4x8(WJ, &lo, &hi); \
+    I4X8(WJ, row * (I / GQ) + (16 * (J) + lane) * 8 / GQ, &lo, &hi); \
     const float sc = vload_half((16 * (J) + lane) * 8 / GQ, srow); \
     if (np > 0) { __global const ushort *hk = hh + (ulong)p0 * I + 8 * (16 * (J) + lane); a0 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a0); } \
     if (np > 1) { __global const ushort *hk = hh + (ulong)p1 * I + 8 * (16 * (J) + lane); a1 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a1); } \
@@ -741,6 +791,11 @@ __kernel void moe_gate_up_g8_i4_t(__global const uint *W, __global const half *S
   __global const uint *rg = (__global const uint *)rec + (ulong)r * kw, *ru = (__global const uint *)rec + (ulong)(I + r) * kw;
   __global const half *s0_ = (__global const half *)(rec + (ulong)I * K);
   __global const half *sg_ = s0_ + (ulong)r * (K / GQ), *su_ = s0_ + (ulong)(I + r) * (K / GQ);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, K, K), *zbu = zb;
+  const ulong zg0 = (ulong)r * (K / GQ), zu0 = (ulong)(I + r) * (K / GQ);
+#endif
   __global const ushort *x0 = x + (ulong)(elist[c0 + min(np - 1, 0u)] / k) * ldx;
   __global const ushort *x1 = x + (ulong)(elist[c0 + min(np - 1, 1u)] / k) * ldx;
   __global const ushort *x2 = x + (ulong)(elist[c0 + min(np - 1, 2u)] / k) * ldx;
@@ -758,8 +813,8 @@ __kernel void moe_gate_up_g8_i4_t(__global const uint *W, __global const half *S
     const uint gi = (u + 16 * (J) + lane) * 8 / GQ; \
     const float sgv = vload_half(gi, sg_), suv = vload_half(gi, su_); \
     float4 glo, ghi, ulo, uhi; \
-    i4x8(G, &glo, &ghi); \
-    i4x8(U, &ulo, &uhi); \
+    I4X8(G, zg0 + gi, &glo, &ghi); \
+    I4X8U(U, zu0 + gi, &ulo, &uhi); \
     if (np > 0) { __global const ushort *xk = x0 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g0 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g0); v0 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v0); } \
     if (np > 1) { __global const ushort *xk = x1 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g1 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g1); v1 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v1); } \
     if (np > 2) { __global const ushort *xk = x2 + 8 * (u + 16 * (J) + lane); const float4 x0 = bf4(xk), x1 = bf4(xk + 4); g2 = fma(dot(glo, x0) + dot(ghi, x1), sgv, g2); v2 = fma(dot(ulo, x0) + dot(uhi, x1), suv, v2); } \
@@ -804,6 +859,10 @@ __kernel void moe_down_g8_i4_t(__global const uint *W, __global const half *S, _
   const ulong dn_off = (ulong)I * H + 4ul * I * H / GQ;
   __global const uint *d0 = (__global const uint *)(rec + dn_off);
   __global const half *ds0 = (__global const half *)(rec + dn_off + (ulong)H * I / 2);
+
+#ifdef ZP
+  __global const uchar *zb = rec + ZP_GU(I, H, H) + (ulong)I * H / GQ;
+#endif
   const uint p0 = elist[c0 + min(np - 1, 0u)];
   const uint p1 = elist[c0 + min(np - 1, 1u)];
   const uint p2 = elist[c0 + min(np - 1, 2u)];
@@ -820,7 +879,7 @@ __kernel void moe_down_g8_i4_t(__global const uint *W, __global const half *S, _
 #define STEP(J, WJ) \
   { \
     float4 lo, hi; \
-    i4x8(WJ, &lo, &hi); \
+    I4X8(WJ, row * (I / GQ) + (16 * (J) + lane) * 8 / GQ, &lo, &hi); \
     const float sc = vload_half((16 * (J) + lane) * 8 / GQ, srow); \
     if (np > 0) { __global const ushort *hk = hh + (ulong)p0 * I + 8 * (16 * (J) + lane); a0 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a0); } \
     if (np > 1) { __global const ushort *hk = hh + (ulong)p1 * I + 8 * (16 * (J) + lane); a1 = fma(dot(lo, bf4(hk)) + dot(hi, bf4(hk + 4)), sc, a1); } \

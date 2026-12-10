@@ -14,6 +14,98 @@
 
 #define SG 16
 
+#ifdef WQ4A
+// ---------------------------------------------------------------------------------------------------------
+// Q4A weights (OpenVINO int4, -DWQ4A builds): every dense matrix row n is a block at W + n * Q4A_RB(K) bytes:
+// K/2 bytes of nibbles (element 2b in the low nibble of byte b), K/128 fp16 scales, K/128 4-bit zero points (low
+// nibble first), padded to 16 bytes; w = s (q - z) per group of 128 columns. A lane takes 8 consecutive columns of
+// one word, as the int4 expert kernels; (q - z) is exact in fp16 (1024 + q minus 1024 + z), the 8 products of a
+// word are summed in fp32 and scaled once per word by the group's scale.
+#define Q4A_RB(K) ((((K) / 2 + (K) / 64 + ((K) / 128 + 1) / 2) + 15) / 16 * 16)
+
+inline __global const uchar *q4a_row(__global const void *W, ulong n, uint K) {
+  return (__global const uchar *)W + n * (ulong)Q4A_RB(K);
+}
+
+inline float4 q4a_bf4(__global const ushort *p) {
+  const ushort4 v = vload4(0, p);
+  return (float4)(bf(v.x), bf(v.y), bf(v.z), bf(v.w));
+}
+
+// The 8 nibbles of w minus z as exact floats: (k0..k3), (k4..k7).
+inline void q4z_x8(uint w, float z, float4 *lo, float4 *hi) {
+  const half m1 = (half)(1024.0f + z);
+  const half2 m = (half2)(m1, m1);
+  const half2 a = as_half2((w & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 b = as_half2(((w >> 4) & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 c = as_half2(((w >> 8) & 0x000F000Fu) | 0x64006400u) - m;
+  const half2 d = as_half2(((w >> 12) & 0x000F000Fu) | 0x64006400u) - m;
+  *lo = (float4)(a.x, b.x, c.x, d.x);
+  *hi = (float4)(a.y, b.y, c.y, d.y);
+}
+
+inline float q4a_zero(__global const uchar *zb, uint g) { return (float)((zb[g >> 1] >> ((g & 1) << 2)) & 15); }
+
+// This lane's part of row . x over columns [k0, k1) (multiples of 128; x bf16).
+inline float q4a_dot(__global const uchar *row, uint K, __global const ushort *x, uint k0, uint k1) {
+  const uint lane = get_sub_group_local_id();
+  __global const uint *q = (__global const uint *)row;
+  __global const half *s = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float acc = 0.0f;
+  uint k = k0;
+  for (; k + 1024 <= k1; k += 1024) {
+    const uint8 w = intel_sub_group_block_read8(q + k / 8);
+#define QSTEP(J, WJ)                                                                          \
+  {                                                                                           \
+    const uint g = k / 128 + (J);                                                             \
+    __global const ushort *xk = x + k + 128 * (J) + 8 * lane;                                 \
+    float4 lo, hi;                                                                            \
+    q4z_x8(WJ, q4a_zero(zb, g), &lo, &hi);                                                    \
+    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), vload_half(g, s), acc);        \
+  }
+    QSTEP(0, w.s0) QSTEP(1, w.s1) QSTEP(2, w.s2) QSTEP(3, w.s3) QSTEP(4, w.s4) QSTEP(5, w.s5) QSTEP(6, w.s6) QSTEP(7, w.s7)
+#undef QSTEP
+  }
+  for (; k < k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    const uint g = k / 128;
+    __global const ushort *xk = x + k + 8 * lane;
+    float4 lo, hi;
+    q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+    acc = fma(dot(lo, q4a_bf4(xk)) + dot(hi, q4a_bf4(xk + 4)), vload_half(g, s), acc);
+  }
+  return acc;
+}
+
+// The same with x in local memory as fp32.
+inline float q4a_dot_l(__global const uchar *row, uint K, __local const float *x, uint k0, uint k1) {
+  const uint lane = get_sub_group_local_id();
+  __global const uint *q = (__global const uint *)row;
+  __global const half *s = (__global const half *)(row + K / 2);
+  __global const uchar *zb = row + K / 2 + K / 64;
+  float acc = 0.0f;
+  for (uint k = k0; k < k1; k += 128) {
+    const uint w = intel_sub_group_block_read(q + k / 8);
+    const uint g = k / 128;
+    __local const float *xk = x + k + 8 * lane;
+    float4 lo, hi;
+    q4z_x8(w, q4a_zero(zb, g), &lo, &hi);
+    acc = fma(dot(lo, vload4(0, xk)) + dot(hi, vload4(0, xk + 4)), vload_half(g, s), acc);
+  }
+  return acc;
+}
+
+// PLE n-gram rows of int8 with one fp16 scale per row (staged rows h = rows[h]).
+__kernel void ple_gather_i8(__global const uchar *table, __global const uchar *scales, __global const ulong *rows,
+                            __global ushort *emb, uint width) {
+  const uint i = get_global_id(0);
+  const uint h = i / width, d = i % width;
+  const ulong r = rows[h];
+  emb[i] = to_bf((float)as_char(table[r * width + d]) * vload_half(r, (__global const half *)scales));
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------------------
 // Embedding: the 4 hyper-connection streams start as copies of the token's embedding row.
 __kernel void embed(__global const ushort *emb, __global ushort *R, uint H, uint hc, __global const Ctl *ctl) {
@@ -29,6 +121,9 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gemv_bf16(__global const ushort *W, __global const ushort *x, __global ushort *y, uint N, uint K) {
   const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
   if (n >= N) return;
+#ifdef WQ4A
+  float acc = q4a_dot(q4a_row(W, n, K), K, x, 0, K);
+#else
   __global const ushort *w = W + (ulong)n * K;
   float acc = 0.0f;
   __attribute__((opencl_unroll_hint(GEMV_UNROLL)))
@@ -44,6 +139,7 @@ __kernel void gemv_bf16(__global const ushort *W, __global const ushort *x, __gl
     acc = fma(bf(wv.s6), bf(xv.s6), acc);
     acc = fma(bf(wv.s7), bf(xv.s7), acc);
   }
+#endif
   acc = sub_group_reduce_add(acc);
   if (get_sub_group_local_id() == 0) y[n] = to_bf(acc);
 }
@@ -722,6 +818,9 @@ __kernel void gemv_bf16_sk(__global const ushort *W, __global const ushort *x, _
   if (sg >= NR * S) return;
   const uint n = sg % NR, s = sg / NR;
   const uint kl = K / S, k0 = s * kl;
+#ifdef WQ4A
+  float acc = q4a_dot(q4a_row(W, n, K), K, x, k0, k0 + kl);
+#else
   __global const ushort *w = W + (ulong)n * K;
   float acc = 0.0f;
   __attribute__((opencl_unroll_hint(GEMV_UNROLL)))
@@ -737,6 +836,7 @@ __kernel void gemv_bf16_sk(__global const ushort *W, __global const ushort *x, _
     acc = fma(bf(wv.s6), bf(xv.s6), acc);
     acc = fma(bf(wv.s7), bf(xv.s7), acc);
   }
+#endif
   acc = sub_group_reduce_add(acc);
   if (get_sub_group_local_id() == 0) part[(ulong)s * N + n] = acc;
 }
@@ -1025,7 +1125,7 @@ __kernel void hc_up_mix_sk(__global const ushort *Wup, __global const float *par
   // cols (4, 8 or 16) output columns per work-group = 4 cols rows of W_up, cols / 4 rows per sub-group
   const uint i0 = get_group_id(0) * cols;
   const uint sgi = get_sub_group_id(), lane = get_sub_group_local_id();
-#if UPMIX_AHEAD
+#if UPMIX_AHEAD && !defined(WQ4A)
   // lr == 256, hc == 4: the 4 rows x 2 blocks of this sub-group are loaded before any is used
   if (lr == 256 && hc == 4 && cols == 16) {
     ushort8 wa[4][2];
@@ -1059,6 +1159,10 @@ __kernel void hc_up_mix_sk(__global const ushort *Wup, __global const float *par
     const uint q = sgi * (cols / 4) + rr;  // 0 .. 4 cols - 1
     const uint s = q / cols, ii = q % cols;
     if (s < hc) {
+#ifdef WQ4A
+      float acc = q4a_dot_l(q4a_row(Wup, s * H + i0 + ii, lr), lr, tl, 0, lr);
+      {
+#else
       __global const ushort *w = Wup + (ulong)(s * H + i0 + ii) * lr;
       float acc = 0.0f;
       for (uint k = 0; k < lr; k += 128) {
@@ -1072,6 +1176,7 @@ __kernel void hc_up_mix_sk(__global const ushort *Wup, __global const float *par
         acc = fma(bf(wv.s5), xk[80], acc);
         acc = fma(bf(wv.s6), xk[96], acc);
         acc = fma(bf(wv.s7), xk[112], acc);
+#endif
       }
       acc = sub_group_reduce_add(acc);
       if (lane == 0) g[s][ii] = rbf(sigmoid_f(rbf(acc)));
@@ -1103,6 +1208,10 @@ __kernel void hc_up_mix(__global const ushort *Wup, __global const ushort *t, __
     const uint q = sgi * 4 + rr;  // 0..63
     const uint s = q / 16, ii = q % 16;
     if (s < hc) {
+#ifdef WQ4A
+      float acc = q4a_dot(q4a_row(Wup, s * H + i0 + ii, lr), lr, t, 0, lr);
+      {
+#else
       __global const ushort *w = Wup + (ulong)(s * H + i0 + ii) * lr;
       float acc = 0.0f;
       for (uint k = 0; k < lr; k += 128) {
@@ -1116,6 +1225,7 @@ __kernel void hc_up_mix(__global const ushort *Wup, __global const ushort *t, __
         acc = fma(bf(wv.s5), bf(xv.s5), acc);
         acc = fma(bf(wv.s6), bf(xv.s6), acc);
         acc = fma(bf(wv.s7), bf(xv.s7), acc);
+#endif
       }
       acc = sub_group_reduce_add(acc);
       if (lane == 0) g[s][ii] = rbf(sigmoid_f(rbf(acc)));
@@ -1272,7 +1382,11 @@ __kernel void gdn_conv_recur(__global const ushort *qkv, __global ushort *cstate
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gemv_i8_head_amax(__global const uint *Q, __global const float *scale, __global const ushort *x,
                                 __global ushort *y, uint N, uint K, uint n_valid, __global float *bv,
-                                __global uint *bi) {
+                                __global uint *bi
+#ifdef WQ4A
+                                , __global const float *zp
+#endif
+                                ) {
   __local float lv[16];
   __local uint li[16];
   const uint n = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
@@ -1282,13 +1396,20 @@ __kernel void gemv_i8_head_amax(__global const uint *Q, __global const float *sc
     const uint kw = K / 4;
     __global const uint *row = Q + (ulong)n * kw;
     float acc = 0.0f;
+#ifdef WQ4A
+    const float z = zp[n];
+#define HQ(WJ) (convert_float4(as_char4(WJ)) - z)
+#else
+#define HQ(WJ) convert_float4(as_char4(WJ))
+#endif
     for (uint u = 0; u < kw; u += 128) {
       const uint8 w = intel_sub_group_block_read8(row + u);
       const uint b = u + lane;
-#define STEP(J, WJ) acc += dot(convert_float4(as_char4(WJ)), bf4(x + 4 * (b + 16 * (J))));
+#define STEP(J, WJ) acc += dot(HQ(WJ), bf4(x + 4 * (b + 16 * (J))));
       STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3) STEP(4, w.s4) STEP(5, w.s5) STEP(6, w.s6) STEP(7, w.s7)
 #undef STEP
     }
+#undef HQ
     acc = sub_group_reduce_add(acc);
     const ushort o = to_bf(acc * scale[n]);
     if (lane == 0) y[n] = o;

@@ -223,10 +223,14 @@ impl<'g> Engine<'g> {
             }
             mode
         });
-        let module = match (kv8, kv_cpu_mode()) {
-            (_, KvMode::Cpu | KvMode::CpuCheck) => gpu.module(kernels::QWEN4_DECODE_KV8_RING, "qwen4_decode_kv8_ring")?,
-            (true, _) => gpu.module(kernels::QWEN4_DECODE_KV8, "qwen4_decode_kv8")?,
-            (false, _) => gpu.module(kernels::QWEN4_DECODE, "qwen4_decode")?,
+        let q4a = !w.q4a.is_empty();
+        anyhow::ensure!(!q4a || kv8, "OpenVINO int4 checkpoints use the 8-bit KV cache: unset Q4_KV8=0");
+        let module = match (kv8, kv_cpu_mode(), q4a) {
+            (_, KvMode::Cpu | KvMode::CpuCheck, true) => gpu.module(kernels::QWEN4_DECODE_KV8_RING_Q4A, "qwen4_decode_kv8_ring_q4a")?,
+            (true, _, true) => gpu.module(kernels::QWEN4_DECODE_KV8_Q4A, "qwen4_decode_kv8_q4a")?,
+            (_, KvMode::Cpu | KvMode::CpuCheck, _) => gpu.module(kernels::QWEN4_DECODE_KV8_RING, "qwen4_decode_kv8_ring")?,
+            (true, _, _) => gpu.module(kernels::QWEN4_DECODE_KV8, "qwen4_decode_kv8")?,
+            (false, _, _) => gpu.module(kernels::QWEN4_DECODE, "qwen4_decode")?,
         };
         let names = [
             "embed", "gemv_bf16", "rmsnorm", "hc_down_act", "hc_mix", "hc_inject", "gdn_conv", "gdn_recur",
@@ -237,6 +241,9 @@ impl<'g> Engine<'g> {
         let mut kern = std::collections::HashMap::new();
         for n in names {
             kern.insert(n, K { k: module.kernel(n)? });
+        }
+        if q4a {
+            kern.insert("ple_gather_i8", K { k: module.kernel("ple_gather_i8")? });
         }
         let module_moe = gpu.module(kernels::QWEN4_MOE, "qwen4_moe")?;
         for n in ["moe_gate_up_act_i4", "moe_down_h_i4", "moe_gate_up_act_bf", "moe_down_h_bf", "ple_gather_bf16"] {
@@ -267,7 +274,13 @@ impl<'g> Engine<'g> {
         };
         let (module_off, off) = match w.offload.as_ref() {
             Some(src) => {
-                let mo = if src.group == 32 { gpu.module(kernels::QWEN4_MOE_T_G32, "qwen4_moe_t_g32")? } else { gpu.module(kernels::QWEN4_MOE_T, "qwen4_moe_t")? };
+                let mo = if src.asym {
+                    gpu.module(kernels::QWEN4_MOE_T_ZP, "qwen4_moe_t_zp")?
+                } else if src.group == 32 {
+                    gpu.module(kernels::QWEN4_MOE_T_G32, "qwen4_moe_t_g32")?
+                } else {
+                    gpu.module(kernels::QWEN4_MOE_T, "qwen4_moe_t")?
+                };
                 for n in ["moe_gate_up_act_i4_t", "moe_down_h_i4_t"] {
                     let k = mo.kernel(n)?;
                     k.set_indirect_access()?; // the experts are read through the table
@@ -275,9 +288,14 @@ impl<'g> Engine<'g> {
                 }
                 // every layer's router rows (the first rows of its moe_in group), for the early routing
                 // (the MTP layer's only when it is loaded)
-                let routers = (0..src.nl)
-                    .map(|l| if l < src.nt { w.group(&format!("model.language_model.layers.{l}.moe_in")).map(|p| p as usize) } else { Ok(w.group("mtp.layers.0.moe_in").map_or(0, |p| p as usize)) })
-                    .collect::<Result<Vec<_>>>()?;
+                let routers = if !w.routers_bf16.is_empty() {
+                    // Q4A routers: their BF16 copies in process memory (the MTP layer's when it is loaded)
+                    (0..src.nl).map(|l| w.routers_bf16.get(l).map_or(0, |r| r.as_ptr() as usize)).collect()
+                } else {
+                    (0..src.nl)
+                        .map(|l| if l < src.nt { w.group(&format!("model.language_model.layers.{l}.moe_in")).map(|p| p as usize) } else { Ok(w.group("mtp.layers.0.moe_in").map_or(0, |p| p as usize)) })
+                        .collect::<Result<Vec<_>>>()?
+                };
                 let off = crate::offload::Offload::new(gpu, src, routers, c.hidden_size as usize)?;
                 (Some(mo), Some(off))
             }
@@ -458,7 +476,11 @@ impl<'g> Engine<'g> {
             rec_names: vec![],
             fence: gpu.fence()?,
         };
-        if std::env::var("Q4_HEAD_BF16").is_err() {
+        if let Some(parts) = e.w.head_ov.take() {
+            // OpenVINO: the checkpoint's own int8 head (a zero point per row)
+            let (v, hs) = (e.m.cfg.vocab_size as usize, e.m.cfg.hidden_size as usize);
+            e.head_i8 = Some(crate::weights::HeadI8::from_parts(gpu, &parts, v, hs)?);
+        } else if std::env::var("Q4_HEAD_BF16").is_err() {
             let t0 = std::time::Instant::now();
             let (v, hs) = (e.m.cfg.vocab_size as usize, e.m.cfg.hidden_size as usize);
             e.head_i8 = Some(crate::weights::HeadI8::quantize(gpu, &e.w, "lm_head.weight", v, hs)?);
@@ -884,6 +906,7 @@ impl<'g> Engine<'g> {
     pub fn enable_split(&mut self, frac: f64, threads: usize, gdn_frac: f64) -> Result<()> {
         anyhow::ensure!(self.replay && self.head_i8.is_some(), "the split needs graph replay and the int8 head");
         anyhow::ensure!(self.kv.is_none(), "the CPU split with the KV cache in CPU memory (Q4_KV_CPU=1) is not supported");
+        anyhow::ensure!(self.w.q4a.is_empty(), "the CPU split computes BF16 rows: not available for OpenVINO int4 checkpoints");
         let v = self.m.cfg.vocab_size;
         let cpu_rows = ((v as f64 * frac) as u32 / 16) * 16;
         const MAX_EVENTS: u32 = 512;
@@ -1462,7 +1485,11 @@ impl<'g> Engine<'g> {
                     self.x_ready(ex)?;
                 }
                 let ng = gpu_rows.div_ceil(16);
-                self.launch("gemv_i8_head_amax", &[Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), self.p("logits"), Arg::U32(gpu_rows), Arg::U32(h), Arg::U32(tokenizer_first_unused()), self.p("amax_v"), self.p("amax_i")], ng, 256)?;
+                let mut args = vec![Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), self.p("logits"), Arg::U32(gpu_rows), Arg::U32(h), Arg::U32(tokenizer_first_unused()), self.p("amax_v"), self.p("amax_i")];
+                if let Some(z) = &hq.zp {
+                    args.push(Arg::Ptr(z.ptr));
+                }
+                self.launch("gemv_i8_head_amax", &args, ng, 256)?;
                 let mut nres = ng;
                 if let Some((_, ec)) = head_ev {
                     self.target().wait_events(&[ec])?;
@@ -1693,7 +1720,7 @@ impl<'g> Engine<'g> {
         let q = format!("{p}.ple");
         let (h, hc, pe) = (c.hidden_size, c.hc_count, c.ple_embed_dim);
         let width = pe / 16;
-        let gather = if self.w.ngram_bf16 { "ple_gather_bf16" } else { "ple_gather" };
+        let gather = if self.w.ngram_i8 { "ple_gather_i8" } else if self.w.ngram_bf16 { "ple_gather_bf16" } else { "ple_gather" };
         let (tab, tsc, rows) = if self.w.ple_map.is_some() {
             (self.p("ple_stage"), self.p("ple_stage_s"), self.p("ple_ids"))
         } else {

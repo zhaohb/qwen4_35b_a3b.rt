@@ -1454,7 +1454,11 @@ impl<'g> Engine<'g> {
         match &self.head_i8 {
             Some(hq) => {
                 let ng = c.vocab_size.div_ceil(16);
-                self.launch("gemv_i8_head_amax", &[Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), self.p("logits"), Arg::U32(c.vocab_size), Arg::U32(h), Arg::U32(tokenizer_first_unused()), self.p("amax_v"), self.p("amax_i")], ng, 256)?;
+                let mut args = vec![Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), self.p("logits"), Arg::U32(c.vocab_size), Arg::U32(h), Arg::U32(tokenizer_first_unused()), self.p("amax_v"), self.p("amax_i")];
+                if let Some(z) = &hq.zp {
+                    args.push(Arg::Ptr(z.ptr));
+                }
+                self.launch("gemv_i8_head_amax", &args, ng, 256)?;
                 self.launch("argmax_final", &[self.p("amax_v"), self.p("amax_i"), Arg::U32(ng), self.p("amax")], 1, 1024)?;
             }
             None => {

@@ -36,6 +36,11 @@ const SPECS: &[Spec] = &[
     Spec { name: "qwen4_moe_xmx_t", src: "moe/qwen4moe_xmx.cl", defines: &["ETAB=1"], extra: "-cl-intel-256-GRF-per-thread" },
     Spec { name: "qwen4_moe_t_g32", src: "moe/qwen4moe.cl", defines: &["ETAB=1", "GQ=32"], extra: "" },
     Spec { name: "qwen4_moe_xmx_t_g32", src: "moe/qwen4moe_xmx.cl", defines: &["ETAB=1", "GQ=32"], extra: "-cl-intel-256-GRF-per-thread" },
+    // OpenVINO int4 checkpoints: dense matrices as Q4A row blocks (WQ4A), asymmetric expert records (ZP)
+    Spec { name: "qwen4_decode_kv8_q4a", src: "decode/qwen4.cl", defines: &["KV8=1", "WQ4A=1"], extra: "" },
+    Spec { name: "qwen4_decode_kv8_ring_q4a", src: "decode/qwen4.cl", defines: &["KV8=1", "IKRAW_RING=4096", "WQ4A=1"], extra: "" },
+    Spec { name: "qwen4_moe_t_zp", src: "moe/qwen4moe.cl", defines: &["ETAB=1", "ZP=1"], extra: "" },
+    Spec { name: "qwen4_moe_xmx_t_zp", src: "moe/qwen4moe_xmx.cl", defines: &["ETAB=1", "ZP=1"], extra: "-cl-intel-256-GRF-per-thread" },
     // 8-bit KV cache (Q4_KV8): the attention KV writers / readers on Q8_0 cells
     Spec { name: "qwen4_decode_kv8", src: "decode/qwen4.cl", defines: &["KV8=1"], extra: "" },
     Spec { name: "qwen4_prefill_kv8", src: "prefill/qwen4p.cl", defines: &["KV8=1"], extra: "" },

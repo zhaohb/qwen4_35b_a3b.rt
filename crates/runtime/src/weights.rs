@@ -137,6 +137,22 @@ impl PleMap {
     }
 }
 
+/// Reads into `buf` at `off` until at least `need` bytes are in (unbuffered: whole sectors, maybe short at the end of
+/// the file).
+#[cfg(not(unix))]
+fn read_at_least(f: &std::fs::File, buf: &mut [u8], off: u64, need: usize) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0usize;
+    while done < need {
+        let n = f.seek_read(&mut buf[done..], off + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 impl PleMap {
     /// `n` bytes at `off` of file `f` into `dst` through a sector-aligned window (unbuffered: no page cache), on
@@ -150,7 +166,9 @@ impl PleMap {
         WIN.with(|w| {
             let mut w = w.borrow_mut();
             let buf = &mut w.0[..len];
-            if let Err(e) = loader::read_exact_at(&self.files[f][rd], buf, a) {
+            // a window past the end of the file (a table at the end of it): the read stops at the end, which is
+            // fine once the row is in
+            if let Err(e) = read_at_least(&self.files[f][rd], buf, a, (off + n as u64 - a) as usize) {
                 // the row cannot be fetched: fail loudly rather than run on stale rows
                 panic!("PLE row read at {off}: {e}");
             }
@@ -255,6 +273,8 @@ pub struct HeadI8<'g> {
     pub scale: Buf<'g>,
     pub rows: usize,
     pub k: usize,
+    /// A zero point per row (OpenVINO's u8 head: w = scale (q - zp)); None: symmetric.
+    pub zp: Option<Buf<'g>>,
 }
 
 impl<'g> HeadI8<'g> {
@@ -287,7 +307,20 @@ impl<'g> HeadI8<'g> {
                 });
             }
         });
-        Ok(HeadI8 { q, scale, rows, k })
+        Ok(HeadI8 { q, scale, rows, k, zp: None })
+    }
+
+    /// The head as stored in an OpenVINO checkpoint: q (int8), a scale and a zero point per row.
+    pub fn from_parts(gpu: &'g Gpu, parts: &(Vec<i8>, Vec<f32>, Vec<f32>), rows: usize, k: usize) -> Result<HeadI8<'g>> {
+        let (qv, sv, zv) = parts;
+        anyhow::ensure!(qv.len() == rows * k && sv.len() == rows && zv.len() == rows, "int8 head: {} / {} / {} values for [{rows}][{k}]", qv.len(), sv.len(), zv.len());
+        let mut q = gpu.alloc(MemKind::Host, rows * k, 1 << 21)?;
+        let mut scale = gpu.alloc(MemKind::Host, rows * 4, 4096)?;
+        let mut zp = gpu.alloc(MemKind::Host, rows * 4, 4096)?;
+        q.as_slice_mut::<i8>().copy_from_slice(qv);
+        scale.as_slice_mut::<f32>().copy_from_slice(sv);
+        zp.as_slice_mut::<f32>().copy_from_slice(zv);
+        Ok(HeadI8 { q, scale, rows, k, zp: Some(zp) })
     }
 }
 
