@@ -31,7 +31,8 @@ impl<'g> Engine<'g> {
         anyhow::ensure!(self.w.dense.contains_key("mtp.fc_embedding.weight"), "the checkpoint has no MTP weights");
         let gpu = self.gpu;
         let c = self.m.cfg.clone();
-        let module = gpu.module(kernels::QWEN4_MTP, "qwen4_mtp")?;
+        // OpenVINO's int8 head has a zero point per row: the draft head's Q4A build takes it
+        let module = if self.w.q4a.is_empty() { gpu.module(kernels::QWEN4_MTP, "qwen4_mtp")? } else { gpu.module(kernels::QWEN4_MTP_Q4A, "qwen4_mtp_q4a")? };
         let mut kern = std::collections::HashMap::new();
         for n in ["mtp_embed", "mtp_combine", "draft_head_amax"] {
             kern.insert(n, module.kernel(n)?);
@@ -85,12 +86,11 @@ impl<'g> Engine<'g> {
         let (s2, e2) = (tokenizer_endoftext(), tokenizer_first_unused());
         let (n1, n2) = if dv == 0 || dv >= s2 { (e2, 0) } else { (dv, e2 - s2) };
         let ng = (n1 + n2).div_ceil(16);
-        self.mlaunch(
-            "draft_head_amax",
-            &[Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), Arg::U32(n1), Arg::U32(s2), Arg::U32(n2), Arg::U32(c.hidden_size), self.p("amax_v"), self.p("amax_i"), self.p("draft_ps")],
-            ng,
-            256,
-        )?;
+        let mut args = vec![Arg::Ptr(hq.q.ptr), Arg::Ptr(hq.scale.ptr), self.p("mixed"), Arg::U32(n1), Arg::U32(s2), Arg::U32(n2), Arg::U32(c.hidden_size), self.p("amax_v"), self.p("amax_i"), self.p("draft_ps")];
+        if let Some(z) = &hq.zp {
+            args.push(Arg::Ptr(z.ptr));
+        }
+        self.mlaunch("draft_head_amax", &args, ng, 256)?;
         self.launch("argmax_final", &[self.p("amax_v"), self.p("amax_i"), Arg::U32(ng), self.p("amax")], 1, 1024)
     }
 

@@ -21,6 +21,8 @@ pub struct Prefill<'g> {
     /// MoE offload: the expert-table DPAS and row kernels.
     _module_moe_xmx_t: Option<Module<'g>>,
     _module_moe_t: Option<Module<'g>>,
+    /// Q4A checkpoints: the BF16 prefill build (hc_up_mix_sk_m_bf, see Engine::bfk).
+    _module_bf: Option<Module<'g>>,
     /// GEMM tile: (tokens per sub-group = 8 TM, rows per sub-group = 16 TN, sub-groups per work-group)
     gemm_tile: (u32, u32, u32),
     /// name -> (buffer, row stride in bytes)
@@ -176,6 +178,13 @@ impl<'g> Engine<'g> {
             }
             kern.insert("ple_gather_m_i8", module.kernel("ple_gather_m_i8")?);
         }
+        let module_bf = if q4a {
+            let mb = gpu.module(kernels::QWEN4_PREFILL_KV8, "qwen4_prefill_kv8_bf")?;
+            kern.insert("hc_up_mix_sk_m_bf", mb.kernel("hc_up_mix_sk_m")?);
+            Some(mb)
+        } else {
+            None
+        };
         for n in ["moe_gate_up_g4_i4", "moe_down_g4_i4", "moe_gate_up_g8_i4", "moe_down_g8_i4", "moe_gate_up_g4_bf", "moe_down_g4_bf",
                   "moe_gate_up_g8_bf", "moe_down_g8_bf", "ple_gather_m_bf16", "moe_act_f32"] {
             kern.insert(n, module_moe.kernel(n)?);
@@ -317,6 +326,7 @@ impl<'g> Engine<'g> {
         let module: Module<'g> = unsafe { std::mem::transmute(module) };
         let module_xmx: Module<'g> = unsafe { std::mem::transmute(module_xmx) };
         let module_gemm: Module<'g> = unsafe { std::mem::transmute(module_gemm) };
+        let module_bf: Option<Module<'g>> = unsafe { std::mem::transmute(module_bf) };
         let module_moe: Module<'g> = unsafe { std::mem::transmute(module_moe) };
         let module_moe_xmx: Module<'g> = unsafe { std::mem::transmute(module_moe_xmx) };
         let module_moe_xmx_t: Option<Module<'g>> = unsafe { std::mem::transmute(module_moe_xmx_t) };
@@ -325,7 +335,7 @@ impl<'g> Engine<'g> {
         if let Some(kv) = self.kv.as_mut() {
             kv.ensure_rows(gpu, m_max.max(8))?;
         }
-        self.prefill = Some(Prefill { kern, _module: module, _module_xmx: module_xmx, _module_gemm: module_gemm, _module_moe: module_moe, _module_moe_xmx: module_moe_xmx, _module_moe_xmx_t: module_moe_xmx_t, _module_moe_t: module_moe_t, gemm_tile, bufs, m_max, nsnap: std::cell::Cell::new(0), snaps: None, vsplit: None, vreg: (0..9).map(|_| None).collect(), force_scalar: std::cell::Cell::new(false), chunk_media: std::cell::Cell::new(false) });
+        self.prefill = Some(Prefill { kern, _module: module, _module_xmx: module_xmx, _module_gemm: module_gemm, _module_moe: module_moe, _module_moe_xmx: module_moe_xmx, _module_moe_xmx_t: module_moe_xmx_t, _module_moe_t: module_moe_t, _module_bf: module_bf, gemm_tile, bufs, m_max, nsnap: std::cell::Cell::new(0), snaps: None, vsplit: None, vreg: (0..9).map(|_| None).collect(), force_scalar: std::cell::Cell::new(false), chunk_media: std::cell::Cell::new(false) });
         Ok(())
     }
 
@@ -405,9 +415,16 @@ impl<'g> Engine<'g> {
     /// gemm with explicit row strides (elements), e.g. a [M][hc][H] buffer as M*hc rows of H.
     #[allow(clippy::too_many_arguments)]
     fn gemm_ld(&self, w: Arg, x: &str, ldx: usize, y: &str, ldy: usize, n: u32, k: u32, m: usize) -> Result<()> {
+        if !self.w.q4a.is_empty() && m > 8 && !self.dpas() {
+            // Q4A weights without DPAS (scalar rows, as decode): the 8-row kernel over 8-row slices
+            for r0 in (0..m).step_by(8) {
+                let mm = (m - r0).min(8);
+                self.plaunch("gemm_bf16_m8", &[w, self.pr16(x, r0), self.pr16(y, r0), Arg::U32(n), Arg::U32(k), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(ldy as u32)], n.div_ceil(16), 256)?;
+            }
+            return Ok(());
+        }
         if !self.w.q4a.is_empty() && m > 8 {
             // Q4A weights: the Q4A DPAS GEMM (64 rows x 256 columns per work-group)
-            anyhow::ensure!(self.dpas(), "OpenVINO int4 checkpoints need the DPAS prefill GEMMs (unset Q4_PF_DPAS=0)");
             return self.plaunch(
                 "gemm_q4a_dpas",
                 &[w, Arg::U32(n), Arg::U32(k), self.pr16(x, 0), Arg::U32(ldx as u32), Arg::U32(m as u32), self.pr16(y, 0), Arg::U32(ldy as u32)],
@@ -495,8 +512,19 @@ impl<'g> Engine<'g> {
     /// Split-K partials of the chunk's rows into part[m] (stride n, s slices).
     fn gemm_sk(&self, w: Arg, x: &str, n: u32, k: u32, s: u32, m: usize) -> Result<()> {
         let ldx = self.prefill.as_ref().unwrap().bufs[x].1 / 2;
+        if !self.w.q4a.is_empty() && m > 8 && !self.dpas() {
+            for r0 in (0..m).step_by(8) {
+                let mm = (m - r0).min(8);
+                self.plaunch(
+                    "gemm_bf16_sk_m8",
+                    &[w, self.pr16(x, r0), self.pr("part", r0, 0, 4), Arg::U32(n), Arg::U32(k), Arg::U32(s), Arg::U32(n), Arg::U32(mm as u32), Arg::U32(ldx as u32), Arg::U32(PS as u32)],
+                    (n * s).div_ceil(16),
+                    256,
+                )?;
+            }
+            return Ok(());
+        }
         if !self.w.q4a.is_empty() && m > 8 {
-            anyhow::ensure!(self.dpas(), "OpenVINO int4 checkpoints need the DPAS prefill GEMMs (unset Q4_PF_DPAS=0)");
             return self.plaunch(
                 "gemm_q4a_dpas_sk",
                 &[w, Arg::U32(n), Arg::U32(k), Arg::U32(s), self.pr16(x, 0), Arg::U32(ldx as u32), Arg::U32(m as u32), self.pr("part", 0, 0, 4), Arg::U32(PS as u32)],
@@ -1104,7 +1132,7 @@ impl<'g> Engine<'g> {
             let pre = "mtp.hyper_connection_mixer";
             self.launch("gemv_bf16_sk", &[self.wp(&format!("{pre}.input_mix_weight_down.weight"))?, self.pr16("n", t), self.p("part"), Arg::U32(lr), Arg::U32(hc * h), Arg::U32(hc), Arg::U32(lr)], (lr * hc).div_ceil(16), 256)?;
             self.launch(
-                "hc_up_mix_sk",
+                self.bfk("hc_up_mix_sk", &format!("{pre}.input_mix_weight_up.weight")),
                 &[self.wp(&format!("{pre}.input_mix_weight_up.weight"))?, self.p("part"), Arg::U32(hc), self.pr16("n", t), self.p("mixed"), self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(0), Arg::U32(lr), Arg::U32(16)],
                 h / 16,
                 256,
@@ -1489,7 +1517,7 @@ impl<'g> Engine<'g> {
         let pre = format!("{lm}.hyper_connection_mixer");
         self.launch("gemv_bf16_sk", &[self.wp(&format!("{pre}.input_mix_weight_down.weight"))?, self.pr16("n", t), self.p("part"), Arg::U32(lr), Arg::U32(hc * h), Arg::U32(hc), Arg::U32(lr)], (lr * hc).div_ceil(16), 256)?;
         self.launch(
-            "hc_up_mix_sk",
+            self.bfk("hc_up_mix_sk", &format!("{pre}.input_mix_weight_up.weight")),
             &[self.wp(&format!("{pre}.input_mix_weight_up.weight"))?, self.p("part"), Arg::U32(hc), self.pr16("n", t), self.p("mixed"), self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(0), Arg::U32(lr), Arg::U32(16)],
             h / 16,
             256,
@@ -1532,7 +1560,20 @@ impl<'g> Engine<'g> {
                 (nrows * m as u32).div_ceil(256),
                 256,
             )?;
-            self.gemm(self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, "t", "u", hc * h, lr, m)?;
+            let wup = format!("{prefix}.input_mix_weight_up.weight");
+            if self.bfk("hc_up_mix_sk", &wup) != "hc_up_mix_sk" {
+                // a BF16 up matrix in a Q4A checkpoint: the BF16 DPAS GEMM
+                let pf = self.prefill.as_ref().unwrap();
+                let (ldx, ldy) = (pf.bufs["t"].1 / 2, pf.bufs["u"].1 / 2);
+                self.plaunch(
+                    "gemm3_dpas_bf16",
+                    &[self.wp(&wup)?, Arg::U32(hc * h), Arg::U32(lr), self.pr16("t", 0), Arg::U32(ldx as u32), Arg::U32(m as u32), self.pr16("u", 0), Arg::U32(ldy as u32)],
+                    (hc * h).div_ceil(256) * (m as u32).div_ceil(256),
+                    512,
+                )?;
+            } else {
+                self.gemm(self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, "t", "u", hc * h, lr, m)?;
+            }
             return self.plaunch(
                 "hc_mix_m",
                 &[self.pr16("u", 0), Arg::U32(self.ld("u", 2)), self.pr16("n", 0), Arg::U32(self.ld("n", 2)), self.pr16("mixed", 0), Arg::U32(self.ld("mixed", 2)), Arg::U32(h), Arg::U32(hc), Arg::U32(m as u32)],
@@ -1545,7 +1586,7 @@ impl<'g> Engine<'g> {
             let pf = self.prefill.as_ref().unwrap();
             let (ldn, ldm, ldi) = (pf.bufs["n"].1 / 2, pf.bufs["mixed"].1 / 2, pf.bufs["inj"].1 / 2);
             return self.plaunch(
-                "hc_up_mix_sk_m",
+                self.bfk("hc_up_mix_sk_m", &format!("{prefix}.input_mix_weight_up.weight")),
                 &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.pr("part", 0, 0, 4), Arg::U32(hc), Arg::U32(PS as u32), self.pr16("n", 0), Arg::U32(ldn as u32),
                   self.pr16("mixed", 0), Arg::U32(ldm as u32), self.pr16("inj", 0), Arg::U32(ldi as u32), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(ninj), Arg::U32(stride), Arg::U32(m as u32)],
                 h / 16,
@@ -1554,7 +1595,7 @@ impl<'g> Engine<'g> {
         }
         for t in 0..m {
             self.launch(
-                "hc_up_mix_sk",
+                self.bfk("hc_up_mix_sk", &format!("{prefix}.input_mix_weight_up.weight")),
                 &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.pr("part", t, 0, 4), Arg::U32(hc), self.pr16("n", t), self.pr16("mixed", t), self.pr16("inj", t),
                   Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(ninj), Arg::U32(stride), Arg::U32(16)],
                 h / 16,

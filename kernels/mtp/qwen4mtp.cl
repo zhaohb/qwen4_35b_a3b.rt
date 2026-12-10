@@ -26,7 +26,11 @@ inline float4 bf4m(__global const ushort *p) {
 // arithmetic as gemv_i8_head_amax; each work-group writes its best (value, absolute row), ties to the lower row.
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void draft_head_amax(__global const uint *Q, __global const float *scale, __global const ushort *x, uint n1,
-                              uint s2, uint n2, uint K, __global float *bv, __global uint *bi, __global float *ps) {
+                              uint s2, uint n2, uint K, __global float *bv, __global uint *bi, __global float *ps
+#ifdef WQ4A
+                              , __global const float *zp  // OpenVINO's head: a zero point per row
+#endif
+                              ) {
   __local float lv[16];
   __local uint li[16];
   const uint g = get_group_id(0) * get_num_sub_groups() + get_sub_group_id();
@@ -38,13 +42,20 @@ __kernel void draft_head_amax(__global const uint *Q, __global const float *scal
     const uint kw = K / 4;
     __global const uint *row = Q + (ulong)n * kw;
     float acc = 0.0f;
+#ifdef WQ4A
+    const float z = zp[n];
+#define HQ4(W) (convert_float4(as_char4(W)) - z)
+#else
+#define HQ4(W) convert_float4(as_char4(W))
+#endif
     for (uint u = 0; u < kw; u += 128) {
       const uint8 w = intel_sub_group_block_read8(row + u);
       const uint b = u + lane;
-#define STEP(J, WJ) acc += dot(convert_float4(as_char4(WJ)), bf4m(x + 4 * (b + 16 * (J))));
+#define STEP(J, WJ) acc += dot(HQ4(WJ), bf4m(x + 4 * (b + 16 * (J))));
       STEP(0, w.s0) STEP(1, w.s1) STEP(2, w.s2) STEP(3, w.s3) STEP(4, w.s4) STEP(5, w.s5) STEP(6, w.s6) STEP(7, w.s7)
 #undef STEP
     }
+#undef HQ4
     acc = sub_group_reduce_add(acc);
     val = bf(to_bf(acc * scale[n]));
   }

@@ -42,6 +42,7 @@ const SPECS: &[Spec] = &[
     Spec { name: "qwen4_prefill_kv8_q4a", src: "prefill/qwen4p.cl", defines: &["KV8=1", "WQ4A=1"], extra: "" },
     Spec { name: "qwen4_prefill_kv8_ring_q4a", src: "prefill/qwen4p.cl", defines: &["KV8=1", "IKRAW_RING=4096", "WQ4A=1"], extra: "" },
     Spec { name: "qwen4_prefill_gemm_q4a", src: "prefill/qwen4p.cl", defines: &["DPAS_K32=1", "GSG=16", "WQ4A=1"], extra: "-cl-intel-256-GRF-per-thread" },
+    Spec { name: "qwen4_mtp_q4a", src: "mtp/qwen4mtp.cl", defines: &["WQ4A=1"], extra: "" },
     Spec { name: "qwen4_moe_t_zp", src: "moe/qwen4moe.cl", defines: &["ETAB=1", "ZP=1"], extra: "" },
     Spec { name: "qwen4_moe_xmx_t_zp", src: "moe/qwen4moe_xmx.cl", defines: &["ETAB=1", "ZP=1"], extra: "-cl-intel-256-GRF-per-thread" },
     // 8-bit KV cache (Q4_KV8): the attention KV writers / readers on Q8_0 cells

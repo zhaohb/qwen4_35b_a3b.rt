@@ -105,6 +105,8 @@ pub struct Engine<'g> {
     _module_moe: Module<'g>,
     /// MoE offload (Q4_OFFLOAD=1): the expert-table kernels and the expert store.
     _module_off: Option<Module<'g>>,
+    /// Q4A checkpoints: the BF16 decode build, for their BF16 matrices' hc_up_mix (*_bf, see Engine::bfk).
+    _module_bf: Option<Module<'g>>,
     off: Option<crate::offload::Offload<'g>>,
     /// KV cache in process memory (Q4_KV_CPU=1): the attention K / V in host stores, staged per layer.
     kv: Option<crate::kvcpu::KvCpu<'g>>,
@@ -249,6 +251,15 @@ impl<'g> Engine<'g> {
         if q4a {
             kern.insert("ple_gather_i8", K { k: module.kernel("ple_gather_i8")? });
         }
+        let module_bf = if q4a {
+            let mb = gpu.module(kernels::QWEN4_DECODE_KV8, "qwen4_decode_kv8_bf")?;
+            for (alias, n) in [("hc_up_mix_sk_bf", "hc_up_mix_sk"), ("hc_up_mix_bf", "hc_up_mix")] {
+                kern.insert(alias, K { k: mb.kernel(n)? });
+            }
+            Some(mb)
+        } else {
+            None
+        };
         let module_moe = gpu.module(kernels::QWEN4_MOE, "qwen4_moe")?;
         for n in ["moe_gate_up_act_i4", "moe_down_h_i4", "moe_gate_up_act_bf", "moe_down_h_bf", "ple_gather_bf16"] {
             kern.insert(n, K { k: module_moe.kernel(n)? });
@@ -453,7 +464,7 @@ impl<'g> Engine<'g> {
         let list = gpu.immediate_list()?;
         let hc_default = c.hc_count;
         let mut e = Engine {
-            gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
+            gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, _module_bf: module_bf, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
             inv_freq, pos: 0, history: vec![], policy: policy::DraftPolicy::new(), draft_dv: std::cell::Cell::new(std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)), draft_dv_last: std::cell::Cell::new(32768), ngram_mult, ngram_off, ngram_vocab, max_ctx,
             prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), probe: None, probe_log: std::cell::RefCell::new(vec![]),
@@ -1220,7 +1231,7 @@ impl<'g> Engine<'g> {
         if self.upmix_sk {
             // hc_down_act_sk folded into the up/mix prologue
             return self.launch(
-                "hc_up_mix_sk",
+                self.bfk("hc_up_mix_sk", &format!("{prefix}.input_mix_weight_up.weight")),
                 &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.p("part"), Arg::U32(sk), self.p("n"), self.p("mixed"), self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr), Arg::U32(ninj), Arg::U32(stride), Arg::U32(self.upmix_cols)],
                 h / self.upmix_cols,
                 256,
@@ -1230,12 +1241,26 @@ impl<'g> Engine<'g> {
         let inj_raw = if inject { self.p("inj_raw") } else { Arg::Ptr(std::ptr::null()) };
         // up projection fused with the mix: 16 columns x hc streams per work-group.
         self.launch(
-            "hc_up_mix",
+            self.bfk("hc_up_mix", &format!("{prefix}.input_mix_weight_up.weight")),
             &[self.wp(&format!("{prefix}.input_mix_weight_up.weight"))?, self.p("t"), self.p("n"), self.p("mixed"), inj_raw, self.p("inj"), Arg::U32(h), Arg::U32(hc), Arg::U32(lr)],
             h / 16,
             256,
         )
     }
+    /// Kernel `k`, or its BF16 build when `w` is a BF16 matrix of a Q4A checkpoint (the MTP mixer's up matrix:
+    /// int8 in the OpenVINO export, dequantized at load).
+    pub(crate) fn bfk(&self, k: &'static str, w: &str) -> &'static str {
+        if self.w.q4a.is_empty() || self.w.q4a.contains(w) {
+            return k;
+        }
+        match k {
+            "hc_up_mix_sk" => "hc_up_mix_sk_bf",
+            "hc_up_mix" => "hc_up_mix_bf",
+            "hc_up_mix_sk_m" => "hc_up_mix_sk_m_bf",
+            other => other,
+        }
+    }
+
     /// n = hc_norm(R) with the given block's weights (layer 0 and after the PLE update).
     fn hc_norm(&self, prefix: &str) -> Result<()> {
         let c = &self.m.cfg;
