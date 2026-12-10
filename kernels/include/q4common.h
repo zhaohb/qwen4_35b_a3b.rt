@@ -115,7 +115,28 @@ inline float attn_scores(__local const float *qs, KVCP Kc, KVCP Vc, uint vshare,
 inline float attn_pv_col(__global const float *ph, KVCP Vc, __global const uint *sel, uint n, uint hd, uint nkv,
                          uint kvh, uint d) {
   float acc = 0.0f;
-  for (uint c = 0; c < n; c++) acc = fma(ph[c], kv_get(Vc, (ulong)sel[c] * nkv + kvh, hd, d), acc);
+  uint c = 0;
+  const ulong rb = hd / 32 * 34;  // bytes of a KV8 row: hd / 32 blocks of (fp16 scale, 32 int8)
+  KVCP vb = Vc + (d / 32) * 34;
+  const uint qo = 2 + d % 32;
+  for (; c + 32 <= n; c += 32) {
+    // ids, then the 32 cells' scales and values, then the FMAs in order (each value as kv_get computes it)
+    uint sc[32];
+    vstore16(vload16(0, sel + c), 0, sc);
+    vstore16(vload16(1, sel + c), 1, sc);
+    float s[32];
+    char q[32];
+    __attribute__((opencl_unroll_hint(32))) for (uint j = 0; j < 32; j++) {
+      KVCP b = vb + ((ulong)sc[j] * nkv + kvh) * rb;
+      s[j] = vload_half(0, (__global const half *)b);
+      q[j] = ((__global const char *)b)[qo];
+    }
+    float pv[32];
+    vstore16(vload16(0, ph + c), 0, pv);
+    vstore16(vload16(1, ph + c), 1, pv);
+    __attribute__((opencl_unroll_hint(32))) for (uint j = 0; j < 32; j++) acc = fma(pv[j], s[j] * (float)q[j], acc);
+  }
+  for (; c < n; c++) acc = fma(ph[c], kv_get(Vc, (ulong)sel[c] * nkv + kvh, hd, d), acc);
   return acc;
 }
 #else
