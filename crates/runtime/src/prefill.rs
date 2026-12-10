@@ -387,6 +387,8 @@ impl<'g> Engine<'g> {
             let mut names = self.prof_names.borrow_mut();
             let e = &self.prof_events[names.len()];
             names.push(name);
+            let mut u = args.iter().filter_map(|a| if let Arg::U32(v) = a { Some(*v) } else { None });
+            self.prof_shapes.borrow_mut().push((u.next().unwrap_or(0), u.next().unwrap_or(0)));
             Some(e)
         };
         self.target().launch(k, [groups, 1, 1], ev, &[])?;
@@ -396,10 +398,15 @@ impl<'g> Engine<'g> {
     /// Adds the timestamps of the launches since the last call to `prof` (prefill runs on the immediate list).
     fn collect_prefill_profile(&mut self) -> Result<()> {
         let names = std::mem::take(&mut *self.prof_names.borrow_mut());
+        let shapes = std::mem::take(&mut *self.prof_shapes.borrow_mut());
         for (i, n) in names.iter().enumerate() {
             let ns = self.prof_events[i].kernel_ns()?;
             self.prof_events[i].host_reset()?;
             let e = self.prof.entry(n).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += ns;
+            let (a, b) = shapes.get(i).copied().unwrap_or((0, 0));
+            let e = self.prof_shape.entry((n, a, b)).or_insert((0, 0.0));
             e.0 += 1;
             e.1 += ns;
         }
@@ -847,8 +854,21 @@ impl<'g> Engine<'g> {
         let kmax = self.prefill.as_ref().and_then(|p| p.snaps.as_ref()).map(|s| s.kmax).context("verify not enabled")?;
         anyhow::ensure!(toks.len() >= 2 && toks.len() <= kmax + 1, "verify takes 2 ..= kmax + 1 rows");
         let m = toks.len();
+        let vt_on = std::env::var("Q4_SPEC_TIMES").is_ok_and(|v| v == "1");
+        let vt0 = std::cell::Cell::new(std::time::Instant::now());
+        let vt = |e: &Self, name: &'static str| {
+            if vt_on {
+                let now = std::time::Instant::now();
+                let mut st = e.spec_times.borrow_mut();
+                let v = st.entry(name).or_insert((0, 0.0));
+                v.0 += 1;
+                v.1 += (now - vt0.get()).as_secs_f64() * 1e3;
+                vt0.set(now);
+            }
+        };
         self.ensure_grid(self.pos as usize + m - 1);
         self.prefill_host(toks)?;
+        vt(self, "v1 host (ple, ctl)");
         if let Some(o) = self.off.as_ref() {
             o.begin_step(toks, &[0, 1]);
         }
@@ -885,14 +905,20 @@ impl<'g> Engine<'g> {
             }
             let pts = self.prefill.as_ref().unwrap().vreg[m].as_ref().unwrap().1.clone();
             self.vpoints_used.set(pts.len());
+            vt(self, "v2 before submit");
             self.gpu.submit(&self.prefill.as_ref().unwrap().vreg[m].as_ref().unwrap().0, &self.fence)?;
             let off_points = pts.iter().any(|p| matches!(p, VJob::Offload { .. }));
             self.serve_points(pts)?;
+            vt(self, "v3 submit + points");
             self.serve_offload_rows(m, off_points)?;
+            vt(self, "v4 handoffs");
             self.fence.wait().map_err(|e| anyhow::anyhow!("{e} (verify, slot {}, pos {})", self.seq, self.pos))?;
+            vt(self, "v5 fence wait");
             self.fence.reset()?;
             self.reset_handoff_events()?;
-            self.reset_vsplit_events(false)
+            let r = self.reset_vsplit_events(false);
+            vt(self, "v6 resets");
+            r
         })();
         self.verify_mode.set(false);
         self.prefill.as_ref().unwrap().nsnap.set(0);
