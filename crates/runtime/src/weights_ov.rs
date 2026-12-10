@@ -248,6 +248,6 @@ fn ple_map_ov(bin: &std::path::Path, rows: u64, q_off: u64, s_off: u64, q_len: u
     #[cfg(not(unix))]
     {
         let files = vec![(0..PLE_READERS).map(|_| crate::offload::open_unbuffered(bin)).collect::<Result<Vec<_>>>()?];
-        Ok(PleMap { rows_per: rows, row_bytes: 128, scale_bytes: 2, data: vec![], scale: vec![], maps: vec![], ranges, rd: vec![(0, q_off, s_off)], files })
+        Ok(PleMap { rows_per: rows, row_bytes: 128, scale_bytes: 2, data: vec![], scale: vec![], maps: vec![], ranges, rd: vec![(0, q_off, s_off)], files, pool: Default::default() })
     }
 }

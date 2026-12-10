@@ -105,6 +105,60 @@ pub struct PleMap {
     /// Per file, one handle per reader thread (reads on one synchronous handle are serialized).
     #[cfg(not(unix))]
     files: Vec<Vec<std::fs::File>>,
+    /// Reader threads for the few rows of a decode step / small chunk (started on first use).
+    #[cfg(not(unix))]
+    pool: std::sync::OnceLock<PlePool>,
+}
+
+/// PLE_READERS persistent threads, reader i on handle i: [`PleMap::copy_rows`] hands each a read (row or scale) and
+/// waits for all.
+#[cfg(not(unix))]
+struct PlePool {
+    slots: Vec<std::sync::Arc<PleSlot>>,
+    left: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One reader's reads: (file, offset, destination, bytes) each, or None.
+#[cfg(not(unix))]
+struct PleSlot {
+    job: std::sync::Mutex<Option<Vec<(usize, u64, usize, usize)>>>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(unix))]
+impl PlePool {
+    fn start(map: *const PleMap) -> PlePool {
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let map = map as usize;
+        let slots = (0..PLE_READERS)
+            .map(|rd| {
+                let slot = std::sync::Arc::new(PleSlot { job: std::sync::Mutex::new(None), cv: std::sync::Condvar::new() });
+                let (s, left) = (slot.clone(), left.clone());
+                std::thread::Builder::new()
+                    .name(format!("ple-reader-{rd}"))
+                    .spawn(move || loop {
+                        let job = {
+                            let mut g = s.job.lock().unwrap();
+                            loop {
+                                if let Some(j) = g.take() {
+                                    break j;
+                                }
+                                g = s.cv.wait(g).unwrap();
+                            }
+                        };
+                        // the map outlives the reads: copy_rows waits for every job it handed out
+                        let m = unsafe { &*(map as *const PleMap) };
+                        for &(f, off, d, n) in &job {
+                            m.read_unbuffered(f, rd, off, d as *mut u8, n);
+                        }
+                        left.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    })
+                    .expect("PLE reader thread");
+                slot
+            })
+            .collect();
+        PlePool { slots, left }
+    }
 }
 
 /// Reader threads of [`PleMap::copy_rows`] on Windows (unbuffered 4-8 KiB reads want a deep queue).
@@ -181,6 +235,34 @@ impl PleMap {
     /// Copies the rows of `jobs` (row, destination, scale destination); on Windows on PLE_READERS threads for a
     /// chunk's rows (16 per token).
     pub fn copy_rows(&self, jobs: &[(u64, usize, usize)]) {
+        #[cfg(not(unix))]
+        if std::env::var("Q4_PLE_POOL").map_or(true, |v| v != "0") {
+            // the reads (rows and scales) dealt round-robin to the pool's readers, all readers in flight together
+            let pool = self.pool.get_or_init(|| PlePool::start(self as *const PleMap));
+            let mut reads = vec![];
+            for &(r, d, s) in jobs {
+                let (p, l) = ((r / self.rows_per) as usize, (r % self.rows_per) as usize);
+                let (f, off, soff) = self.rd[p];
+                reads.push((f, off + (l * self.row_bytes) as u64, d, self.row_bytes));
+                if self.scale_bytes > 0 {
+                    reads.push((f, soff + (l * self.scale_bytes) as u64, s, self.scale_bytes));
+                }
+            }
+            let nr = reads.len().min(PLE_READERS);
+            let mut per: Vec<Vec<(usize, u64, usize, usize)>> = vec![vec![]; nr];
+            for (i, r) in reads.into_iter().enumerate() {
+                per[i % nr].push(r);
+            }
+            pool.left.store(nr, std::sync::atomic::Ordering::Release);
+            for (slot, job) in pool.slots.iter().zip(per) {
+                *slot.job.lock().unwrap() = Some(job);
+                slot.cv.notify_one();
+            }
+            while pool.left.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                std::hint::spin_loop();
+            }
+            return;
+        }
         #[cfg(not(unix))]
         if jobs.len() >= 64 {
             let per = jobs.len().div_ceil(PLE_READERS);
@@ -646,6 +728,8 @@ impl<'g> Weights<'g> {
                 rd,
                 #[cfg(not(unix))]
                 files,
+                #[cfg(not(unix))]
+                pool: Default::default(),
             });
         }
         let ngram = if mapped { Span { offset: 0, bytes: 0 } } else { plan.reserve(ngram_rows * width * eb) };

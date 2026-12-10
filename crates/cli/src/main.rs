@@ -731,12 +731,18 @@ fn decode(dir: &std::path::Path, golden: &[std::path::PathBuf], prompt: Option<S
                 eprintln!("{:<16} {:>6} launches/step {:>8.3} ms/step {:>5.1}%", name, *cnt as f64 / steps, ns / steps / 1e6, ns / total * 100.0);
             }
             eprintln!("kernel time {:.2} ms/step over {} steps", total / steps / 1e6, steps);
-            if std::env::var("Q4_PROF_SHAPES").is_ok_and(|v| v == "1") {
-                // per kernel and first two u32 arguments (a GEMV's N, K): launches, time per launch, time per step
-                let mut rows: Vec<_> = eng.prof_shape.iter().collect();
+            let (tn, span, busy) = eng.timeline_tot;
+            if tn > 0 {
+                let tn = tn as f64;
+                let gaps: f64 = eng.timeline.values().map(|v| v.1).sum();
+                eprintln!("timeline: GPU span {:.3} ms/step, kernels busy {:.3}, gaps {:.3} ({} steps)", span / tn / 1e6, busy / tn / 1e6, gaps / tn / 1e6, tn);
+                let mut rows: Vec<_> = eng.timeline.iter().collect();
                 rows.sort_by(|a, b| b.1.1.partial_cmp(&a.1.1).unwrap());
-                for ((name, a, b), (cnt, ns)) in rows.into_iter().take(40) {
-                    eprintln!("shape {:<22} {:>6} {:>6} {:>6.1} launches/step {:>8.1} us/launch {:>7.3} ms/step", name, a, b, *cnt as f64 / steps, ns / *cnt as f64 / 1e3, ns / steps / 1e6);
+                for (k, (cnt, ms)) in eng.host_phases.borrow().iter() {
+                    eprintln!("host {:<30} {:>7.3} ms/step ({} steps)", k, ms / *cnt as f64, cnt);
+                }
+                for ((p, n), (cnt, ns)) in rows.into_iter().take(25) {
+                    eprintln!("gap {:<22} -> {:<22} {:>6.1}/step {:>7.2} us each {:>7.3} ms/step", p, n, *cnt as f64 / tn, ns / *cnt as f64 / 1e3, ns / tn / 1e6);
                 }
             }
             if std::env::var("Q4_PROF_SHAPES").is_ok_and(|v| v == "1") {

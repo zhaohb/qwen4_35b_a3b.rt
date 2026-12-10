@@ -156,6 +156,13 @@ pub struct Engine<'g> {
     probe: Option<(ze::EventPool<'g>, Vec<ze::Event<'g>>)>,
     probe_log: std::cell::RefCell<Vec<(&'static str, String)>>,
     pub prof: std::collections::BTreeMap<&'static str, (u64, f64)>,
+    /// Q4_TIMELINE=1: idle gaps between consecutive kernels per (previous, next) kernel name (count, ns), and the
+    /// steps' GPU span / busy totals (steps, span ns, busy ns).
+    pub timeline: std::collections::BTreeMap<(&'static str, &'static str), (u64, f64)>,
+    pub timeline_tot: (u64, f64, f64),
+    /// Q4_TIMELINE=1: host phases of the decode steps (count, ms) and the end of the last step.
+    pub host_phases: std::cell::RefCell<std::collections::BTreeMap<&'static str, (u64, f64)>>,
+    host_last: std::cell::Cell<Option<std::time::Instant>>,
     /// Q4_SPEC_TIMES=1: wall ms and count per speculative-step stage (drafts, verify, keep, catchup, plain).
     pub spec_times: std::cell::RefCell<std::collections::BTreeMap<&'static str, (u64, f64)>>,
     /// The same per (kernel, first two u32 arguments) (--profile; shown with Q4_PROF_SHAPES=1).
@@ -475,7 +482,7 @@ impl<'g> Engine<'g> {
             gpu, m, w, _module: module, _module_moe: module_moe, _module_off: module_off, _module_bf: module_bf, off, kv, emb_cpu, kern, list, bufs, conv_state, rec_state, kcache, vcache, ikraw, ikc, ple_hist, empty_hist: vec![],
             nseq, seq: 0, parked: (0..nseq).map(|_| None).collect(), batch_rows: std::cell::RefCell::new(None), blists: vec![], batch_logits: std::cell::Cell::new(false),
             inv_freq, pos: 0, history: vec![], policy: policy::DraftPolicy::new(), draft_dv: std::cell::Cell::new(std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)), draft_dv_last: std::cell::Cell::new(32768), ngram_mult, ngram_off, ngram_vocab, max_ctx,
-            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), spec_times: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
+            prof_pool: None, prof_events: vec![], prof_names: std::cell::RefCell::new(vec![]), prof: Default::default(), timeline: Default::default(), timeline_tot: (0, 0.0, 0.0), host_phases: Default::default(), host_last: std::cell::Cell::new(None), spec_times: Default::default(), prof_shape: Default::default(), prof_shapes: Default::default(), rec_shapes: vec![], probe: None, probe_log: std::cell::RefCell::new(vec![]),
             moe_v1: std::env::var("Q4_MOE_V1").is_ok(),
             replay: std::env::var("Q4_EAGER").is_err(),
             head_i8: None,
@@ -1198,9 +1205,35 @@ impl<'g> Engine<'g> {
         }
     }
 
+    fn host_phase(&self, name: &'static str, d: std::time::Duration) {
+        let mut m = self.host_phases.borrow_mut();
+        let e = m.entry(name).or_insert((0, 0.0));
+        e.0 += 1;
+        e.1 += d.as_secs_f64() * 1e3;
+    }
+
     fn collect_profile(&mut self) -> Result<()> {
         let names = if self.replay { self.rec_names.clone() } else { std::mem::take(&mut *self.prof_names.borrow_mut()) };
         let shapes = if self.replay { self.rec_shapes.clone() } else { std::mem::take(&mut *self.prof_shapes.borrow_mut()) };
+        if std::env::var("Q4_TIMELINE").is_ok_and(|v| v == "1") && !names.is_empty() {
+            let tick = self.gpu.info.timer_ns_per_tick;
+            let ts: Vec<(u64, u64)> = (0..names.len()).map(|i| self.prof_events[i].kernel_ticks()).collect::<ze::Result<_>>()?;
+            let (mut busy, mut first, mut last) = (0.0, u64::MAX, 0u64);
+            for (i, &(a, b)) in ts.iter().enumerate() {
+                busy += b.wrapping_sub(a) as f64 * tick;
+                first = first.min(a);
+                last = last.max(b);
+                if i > 0 {
+                    let gap = a.saturating_sub(ts[i - 1].1) as f64 * tick;
+                    let e = self.timeline.entry((names[i - 1], names[i])).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += gap;
+                }
+            }
+            self.timeline_tot.0 += 1;
+            self.timeline_tot.1 += last.saturating_sub(first) as f64 * tick;
+            self.timeline_tot.2 += busy;
+        }
         for (i, n) in names.iter().enumerate() {
             let ns = self.prof_events[i].kernel_ns()?;
             self.prof_events[i].host_reset()?;
@@ -1406,9 +1439,25 @@ impl<'g> Engine<'g> {
     }
 
     pub fn step(&mut self, token: u32) -> Result<u32> {
+        let tl_on = std::env::var("Q4_TIMELINE").is_ok_and(|v| v == "1");
+        let mut tl_t = std::time::Instant::now();
+        if tl_on {
+            if let Some(last) = self.host_last.get() {
+                self.host_phase("0 between steps", tl_t - last);
+            }
+        }
+        let mut tl = |e: &Self, name: &'static str| {
+            if tl_on {
+                let now = std::time::Instant::now();
+                e.host_phase(name, now - tl_t);
+                tl_t = now;
+            }
+        };
         anyhow::ensure!((self.pos as usize) < self.max_ctx, "context full");
         self.offload_prepare(false)?;
+        tl(self, "1a offload_prepare");
         self.ensure_grid(self.pos as usize);
+        tl(self, "1b ensure_grid");
         self.history.push(token);
         let c = self.m.cfg.clone();
         let pos = self.pos;
@@ -1425,19 +1474,22 @@ impl<'g> Engine<'g> {
         let (csb, snb) = self.cos_sin(blk);
         self.bufs.get_mut("csb").unwrap().as_slice_mut::<u16>()[..csb.len()].copy_from_slice(&csb);
         self.bufs.get_mut("snb").unwrap().as_slice_mut::<u16>()[..snb.len()].copy_from_slice(&snb);
+        tl(self, "1c ctl/rope");
         let rows = self.ngram_rows();
         self.bufs.get_mut("ple_rows").unwrap().as_slice_mut::<u64>()[..16].copy_from_slice(&rows);
+        tl(self, "1d ngram_rows");
         if let Some(row) = self.emb_row(token) {
             unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), self.bufs["emb_stage"].ptr as *mut u8, row.len()) };
         }
+        tl(self, "1e emb_row");
         if let Some(pm) = self.w.ple_map.as_ref() {
             let (d, s) = (self.bufs["ple_stage"].ptr as *mut u8, self.bufs["ple_stage_s"].ptr as *mut u8);
-            for (h, &r) in rows.iter().enumerate() {
-                pm.copy_row(r, unsafe { d.add(h * pm.row_bytes) }, unsafe { s.add(h * pm.scale_bytes) });
-            }
+            let jobs: Vec<(u64, usize, usize)> = rows.iter().enumerate().map(|(h, &r)| (r, d as usize + h * pm.row_bytes, s as usize + h * pm.scale_bytes)).collect();
+            pm.copy_rows(&jobs);
             let ids: Vec<u64> = (0..16).collect();
             self.bufs.get_mut("ple_ids").unwrap().as_slice_mut::<u64>()[..16].copy_from_slice(&ids);
         }
+        tl(self, "1f ple rows");
         if let Some(o) = self.off.as_ref() {
             o.begin_step(&[token], &[0, 1]);
         }
@@ -1457,7 +1509,9 @@ impl<'g> Engine<'g> {
                 self.rec_names = std::mem::take(&mut *self.prof_names.borrow_mut());
                 self.rec_shapes = std::mem::take(&mut *self.prof_shapes.borrow_mut());
             }
+            tl(self, "1 before submit");
             self.gpu.submit(self.reg.as_ref().unwrap(), &self.fence)?;
+            tl(self, "2 submit");
             if self.split.is_some() {
                 self.split_cpu()?;
             }
@@ -1465,9 +1519,12 @@ impl<'g> Engine<'g> {
                 // (with the split the expert handoffs are split points)
                 self.serve_handoffs(Rows::Decode, 0..self.m.layers.len())?;
             }
+            tl(self, "3 handoffs");
             self.fence.wait().map_err(|e| anyhow::anyhow!("{e} (decode step, slot {}, pos {})", self.seq, self.pos))?;
+            tl(self, "4 fence wait");
             self.fence.reset()?;
             self.reset_handoff_events()?;
+            tl(self, "5 resets");
             if let Some(sp) = &self.split {
                 for e in &sp.events[..2 * sp.points.borrow().len()] {
                     e.host_reset()?;
@@ -1479,6 +1536,10 @@ impl<'g> Engine<'g> {
         }
         if !self.prof_events.is_empty() {
             self.collect_profile()?;
+        }
+        tl(self, "6 after (profile, nan check)");
+        if tl_on {
+            self.host_last.set(Some(std::time::Instant::now()));
         }
         self.pos += 1;
         if let Ok(dir) = std::env::var("Q4_DUMP_HEAD") {
