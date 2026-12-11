@@ -14,16 +14,17 @@ English | [中文](README_zh.md)
 
 *Q4RT Studio with qwen4_35b_a3b.rt on a Windows 11 laptop (Arc B390, int4 with MoE offload).*
 
-Two checkpoints are supported:
+Three checkpoints are supported:
 
 | Model | Quantization | Notes |
 |---|---|---|
 | [intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound](https://huggingface.co/intel-ai/Qwen4-35B-A3B-MXFP8-AutoRound) | Routed experts and the PLE table in MXFP8 (E4M3 + E8M0, auto-round RTN), everything else BF16 | Main baseline; outputs pass the golden gate (judged against transformers 5.26 in fp32) |
+| [OpenVINO/Qwen4-35B-A3B-int4-ov](https://huggingface.co/OpenVINO/Qwen4-35B-A3B-int4-ov) | OpenVINO IR (NNCF, data-free): every language-model and MTP matrix in int4 asymmetric group 128 (4-bit weights, fp16 scale, 4-bit zero point); lm_head int8 asymmetric; embedding, PLE table and vision tower int8 symmetric | Read directly from the IR, no conversion; MoE offload only (`Q4_OFFLOAD=1`, tested on Windows 11); the fastest checkpoint ([OpenVINO int4](#openvino-int4)) |
 | [palmfuture/Qwen4-35B-A3B-GPTQ-Int4](https://huggingface.co/palmfuture/Qwen4-35B-A3B-GPTQ-Int4) | Routed experts in GPTQ int4 (group 128; newer revisions use group 32, which the MoE offload path supports); MTP experts and the PLE table BF16; everything else BF16 | Faster; outputs agree with FP8 in meaning, not guaranteed word for word |
 
-Both are quantized from the original [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). Put the downloaded model next to the repository, e.g. `../Qwen4-35B-A3B-GPTQ-Int4`.
+All are quantized from the original [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B). Put the downloaded model next to the repository, e.g. `../Qwen4-35B-A3B-GPTQ-Int4`.
 
-The engine never changes weight precision, with one exception: the lm_head is quantized to int8 at load time, per row with one fp32 scale.
+The engine never changes weight precision, with one exception: the lm_head of the safetensors checkpoints is quantized to int8 at load time, per row with one fp32 scale.
 
 ---
 
@@ -123,6 +124,7 @@ qwen4_35b_a3b.rt/
 │   │                           unbuffered reads (io), next-layer expert prediction (predict), GPU budget (budget)
 │   ├── kernels/                build.rs compiles kernels/ (ocloc on Linux, the driver's OpenCL on Windows)
 │   ├── loader/                 safetensors checkpoint access, expected-tensor check
+│   ├── ovir/                   OpenVINO IR reader: graph parsing, tensor mapping to the engine's names, int4 / int8 constants
 │   ├── model/                  model shape from config.json
 │   ├── tokenizer/              Qwen4 tokenizer, chat template, response parser (reasoning, tool calls)
 │   ├── vision/                 image preprocessing for the vision tower
@@ -148,7 +150,7 @@ qwen4_35b_a3b.rt/
 
 ## Windows 11 (MoE offload)
 
-On a Windows 11 Panther Lake laptop the GPU sees only part of system memory (about 16.5 GiB on a 32 GB machine), less than the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the dense weights and the most used experts stay on the GPU, and the other experts are read on demand from an expert file on the NVMe disk. By default an expert that is not in memory yet is skipped during decode instead of waited for; this is faster but changes the output (`Q4_EXPERT_SKIP_MISSING=0` gives output identical to the GPU-resident path). Only the int4 checkpoint is supported.
+On a Windows 11 Panther Lake laptop the GPU sees only part of system memory (about 16.5 GiB on a 32 GB machine), less than the 24.9 GB of int4 weights. With `Q4_OFFLOAD=1` the dense weights and the most used experts stay on the GPU, and the other experts are read on demand from an expert file on the NVMe disk. By default an expert that is not in memory yet is skipped during decode instead of waited for; this is faster but changes the output (`Q4_EXPERT_SKIP_MISSING=0` gives output identical to the GPU-resident path). The int4 checkpoints are supported (GPTQ and [OpenVINO int4](#openvino-int4)).
 
 Requirements and build steps: [Windows 11 (tested environment)](#windows-11-tested-environment) and [Build / Windows 11](#windows-11).
 
@@ -169,26 +171,71 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-GPTQ-Int4 --host 127.0.0.1 --port
 
 With `Q4_OFFLOAD=1` the server defaults to a 128K context, MTP k=2 with prompt lookup, and greedy decoding for requests without a temperature.
 
-### Performance (Arc B390 laptop, 32 GB LPDDR5x, int4 group 32)
+### Performance (Arc B390 laptop, 32 GB LPDDR5x, GPTQ int4 group 32)
 
 `q4rt decode` with the defaults, document-summary prompt, 256 generated tokens, greedy:
 
 | Prompt | Context | Mode | TTFT | TPOT |
 |---|---|---|---:|---:|
-| 1K | 8K | plain | 2.39 s | **53.3 ms** (18.8 tok/s) |
-| 1K | 8K | MTP k=2 | 2.56 s | **30.6 ms** (32.7 tok/s) |
-| 4K | 8K | plain | 5.48 s | **56.4 ms** (17.7 tok/s) |
-| 4K | 8K | MTP k=2 | 6.22 s | **34.2 ms** (29.2 tok/s) |
-| 1K | 128K | plain | 2.54 s | **53.7 ms** (18.6 tok/s) |
-| 1K | 128K | MTP k=2 | 2.69 s | **31.8 ms** (31.4 tok/s) |
-| 4K | 128K | plain | 5.77 s | **57.5 ms** (17.4 tok/s) |
-| 4K | 128K | MTP k=2 | 6.09 s | **35.4 ms** (28.2 tok/s) |
+| 1K | 8K | plain | 2.63 s | **48.1 ms** (20.8 tok/s) |
+| 1K | 8K | MTP k=2 | 2.82 s | **27.1 ms** (36.9 tok/s) |
+| 1K | 128K | plain | 2.79 s | **48.4 ms** (20.7 tok/s) |
+| 1K | 128K | MTP k=2 | 3.40 s | **26.9 ms** (37.2 tok/s) |
+| 4K | 8K | plain | 5.99 s | **49.8 ms** (20.1 tok/s) |
+| 4K | 8K | MTP k=2 | 6.30 s | **30.0 ms** (33.3 tok/s) |
+| 4K | 128K | plain | 6.35 s | **51.3 ms** (19.5 tok/s) |
+| 4K | 128K | MTP k=2 | 6.70 s | **30.2 ms** (33.1 tok/s) |
 
 ```bat
 set Q4_OFFLOAD=1
 rem plain: set Q4_MTP=0& set Q4_LOOKUP=0 and drop --mtp 2
 target\release\q4rt.exe decode ..\Qwen4-35B-A3B-GPTQ-Int4 --prompt-file prompt_1k.txt --n 256 --prefill 1024 --mtp 2
 ```
+
+### OpenVINO int4
+
+The engine reads the OpenVINO IR export [OpenVINO/Qwen4-35B-A3B-int4-ov](https://huggingface.co/OpenVINO/Qwen4-35B-A3B-int4-ov) directly (`openvino_language_model.xml` / `.bin`, `openvino_mtp_model.*`, the embedding and tokenizer files): no OpenVINO runtime and no conversion step. Pass the model directory as for the other checkpoints; the format is detected from `openvino_language_model.xml`.
+
+- The int4 dense layers are read as they are (4-bit weights, fp16 scale, 4-bit zero point; dequantized exactly in the kernels), so a token reads about 2.3 GB instead of 4.9 GB for the GPTQ checkpoint (BF16 dense layers).
+- The lm_head is used as the IR stores it (int8). The GDN short-convolution weights are converted to BF16 at load, as the safetensors checkpoints store them.
+- `Q4_OFFLOAD=1` is required. The first start writes the expert file `q4rt_experts_ov_int4.bin` (17.2 GB) next to the model.
+- Tested on Windows 11. Image input (vision tower) has not been tested with this checkpoint yet.
+
+```bat
+set Q4_OFFLOAD=1
+target\release\q4rt.exe decode ..\Qwen4-35B-A3B-int4-ov --prompt "Write a haiku about the moon." --n 128
+target\release\q4rt.exe serve ..\Qwen4-35B-A3B-int4-ov --host 127.0.0.1 --port 8000
+rem check an IR export: tensor mapping and shapes (--load also loads it)
+target\release\q4rt.exe ov-inspect ..\Qwen4-35B-A3B-int4-ov
+```
+
+Performance with the same settings as the GPTQ table above:
+
+| Prompt | Context | Mode | TTFT | TPOT |
+|---|---|---|---:|---:|
+| 1K | 8K | plain | 2.18 s | **23.6 ms** (42.4 tok/s) |
+| 1K | 8K | MTP k=2 | 1.86 s | **19.0 ms** (52.6 tok/s) |
+| 1K | 128K | plain | 1.84 s | **23.8 ms** (42.0 tok/s) |
+| 1K | 128K | MTP k=2 | 1.99 s | **19.0 ms** (52.6 tok/s) |
+| 4K | 8K | plain | 4.74 s | **24.7 ms** (40.5 tok/s) |
+| 4K | 8K | MTP k=2 | 5.04 s | **20.4 ms** (49.0 tok/s) |
+| 4K | 128K | plain | 5.05 s | **26.1 ms** (38.3 tok/s) |
+| 4K | 128K | MTP k=2 | 5.45 s | **20.9 ms** (47.8 tok/s) |
+
+### Accuracy and skipping SSD experts
+
+GSM8K (test, first 200) and MMLU (300 questions sampled over the test split) through the server with its defaults (128K context, MTP k=2, greedy, thinking off):
+
+| Checkpoint | Experts not in memory | GSM8K | MMLU |
+|---|---|---:|---:|
+| GPTQ int4 | read (`Q4_EXPERT_SKIP_MISSING=0`) | 192 / 200 | 213 / 300 |
+| GPTQ int4 | skipped (default) | 122 / 200 | 211 / 300 |
+| OpenVINO int4 | read (`Q4_EXPERT_SKIP_MISSING=0`) | 177 / 200 | 208 / 300 |
+| OpenVINO int4 | skipped (default) | 181 / 200 | 208 / 300 |
+
+- Skipping costs accuracy only when many experts are missing. The OpenVINO checkpoint keeps 164 of 256 experts per layer on the GPU in the server's 128K configuration and skips only a few of the 320 expert uses per token (1.75 measured with 184 per layer): no measurable loss. The GPTQ checkpoint has BF16 dense layers and keeps only 109 of 256 experts per layer; it skips about 27 uses per token (27.5 measured with 107 per layer), and long answers such as GSM8K's start to go wrong.
+- With the GPTQ checkpoint, set `Q4_EXPERT_SKIP_MISSING=0` for math, code and other long, exact answers.
+- The OpenVINO checkpoint scores below GPTQ with every expert read (GSM8K 177 vs 192); its export uses data-free int4 for every matrix.
 
 ### Options
 
