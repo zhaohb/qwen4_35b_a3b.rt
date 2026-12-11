@@ -12,7 +12,7 @@ English | [中文](README_zh.md)
 
 ![Q4RT Studio with qwen4_35b_a3b.rt on Windows 11](assets/qwen4_35b_a3b_rust.gif)
 
-*Q4RT Studio with qwen4_35b_a3b.rt on a Windows 11 laptop (Arc B390, int4 with MoE offload).*
+*Q4RT Studio with qwen4_35b_a3b.rt on a Windows 11 laptop (Arc B390, GPTQ int4 with MoE offload).*
 
 Three checkpoints are supported:
 
@@ -208,6 +208,10 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-int4-ov --host 127.0.0.1 --port 8
 rem check an IR export: tensor mapping and shapes (--load also loads it)
 target\release\q4rt.exe ov-inspect ..\Qwen4-35B-A3B-int4-ov
 ```
+
+![Q4RT Studio with the OpenVINO IR int4 checkpoint on Windows 11](assets/qwen4_35b_a3b_ov.gif)
+
+*Q4RT Studio on a Windows 11 laptop (Arc B390) with the OpenVINO IR checkpoint ([OpenVINO/Qwen4-35B-A3B-int4-ov](https://huggingface.co/OpenVINO/Qwen4-35B-A3B-int4-ov)), MoE offload and server defaults.*
 
 Performance with the same settings as the GPTQ table above:
 

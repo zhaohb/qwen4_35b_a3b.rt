@@ -12,7 +12,7 @@
 
 ![Q4RT Studio 在 Windows 11 上运行 qwen4_35b_a3b.rt](assets/qwen4_35b_a3b_rust.gif)
 
-*Q4RT Studio 在 Windows 11 笔记本（Arc B390，int4 + MoE offload）上运行 qwen4_35b_a3b.rt。*
+*Q4RT Studio 在 Windows 11 笔记本（Arc B390，GPTQ int4 + MoE offload）上运行 qwen4_35b_a3b.rt。*
 
 支持三种 checkpoint：
 
@@ -207,6 +207,10 @@ target\release\q4rt.exe serve ..\Qwen4-35B-A3B-int4-ov --host 127.0.0.1 --port 8
 rem 检查一个 IR 导出：张量映射和形状（--load 还会实际加载）
 target\release\q4rt.exe ov-inspect ..\Qwen4-35B-A3B-int4-ov
 ```
+
+![Q4RT Studio 在 Windows 11 上运行 OpenVINO IR int4 checkpoint](assets/qwen4_35b_a3b_ov.gif)
+
+*OpenVINO IR 的效果：Q4RT Studio 在 Windows 11 笔记本（Arc B390）上运行 OpenVINO IR checkpoint（[OpenVINO/Qwen4-35B-A3B-int4-ov](https://huggingface.co/OpenVINO/Qwen4-35B-A3B-int4-ov)），MoE offload，server 默认配置。*
 
 性能（与上面 GPTQ 的表同样的设置）：
 
