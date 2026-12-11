@@ -1997,7 +1997,7 @@ impl<'g> Engine<'g> {
                 let mm = (t1 - t0) as u32;
                 let ctlr = self.pr("ctl", t0, 0, 4);
                 // attn_prefill_dpas is built for head_dim 256 (registers-only accumulators)
-                if self.dpas() && nh / nkv == 8 && hd == 256 && self.w.q4a.is_empty() {
+                if self.dpas() && nh / nkv == 8 && hd == 256 {
                     self.plaunch(
                         "attn_prefill_dpas",
                         &[self.pr16("qout", t0), Arg::U32(self.ld("qout", 2)), kc, vc, sel, Arg::U32(self.ld("sel", 4)), self.pr("pscr", t0, 0, 4), self.pr16("gate", t0), Arg::U32(self.ld("gate", 2)),
